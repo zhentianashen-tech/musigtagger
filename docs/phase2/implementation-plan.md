@@ -103,12 +103,16 @@ them.
 - **Owner:** Application & Integration Engineer.
 - **Files:** `app/review.py` (or a new `app/discrepancy.py`) + store methods for a new
   `review_items` table (schema in U6) + `app/events.py` (additive `discrepancy` event).
-- **Tests:** synonym/alias-equivalent claims raise **no** item; a material disagreement
-  raises **exactly one** item per (track, facet); multiple sources on the same facet collapse
-  to one item; the five review states are unchanged.
-- **Definition of done:** alias folding uses `TaxonomyService.tag_id_for_label` only (no
-  classification in the app); the engine-owned payload (field #4) is consumed, not
-  re-derived.
+- **Tests:** synonym/alias-equivalent claims raise **no** item; ancestor–descendant claims
+  (a genre parent vs. its child) raise **no** item; existing evidence below the accepted
+  high-confidence threshold raises **no** item; a material disagreement with high-confidence
+  existing evidence raises **exactly one** item per (track, facet); multiple sources on the
+  same facet collapse to one item; the five review states are unchanged.
+- **Definition of done:** alias and ancestor–descendant folding uses
+  `TaxonomyService.tag_id_for_label` + the taxonomy hierarchy only (no classification in the
+  app); the high-confidence threshold is consumed from the evaluator-owned definition
+  (contracts-v2 §9.2), never hard-coded; the engine-owned payload (field #4) is consumed,
+  not re-derived.
 
 ### U5 — Per-library taxonomy `1.1.0` re-pin
 
@@ -193,8 +197,10 @@ them.
    works.
 4. **Re-pin e2e:** upgrade `1.0.0` → `1.1.0`, confirm historical rows keep `1.0.0`, new rows
    use `1.1.0`, and `taxonomy_repin` is emitted.
-5. **Discrepancy e2e:** a track whose embedded genre materially disagrees with the audio
-   claim yields exactly one review item; an alias-only disagreement yields none.
+5. **Discrepancy e2e:** a track whose embedded genre materially disagrees with a
+   high-confidence audio claim yields exactly one review item; an alias-only disagreement
+   yields none; an ancestor–descendant-only disagreement (genre parent vs. child) yields
+   none; existing evidence below the accepted high-confidence threshold yields none.
 6. **Safety e2e:** a write aimed at `protected_roots` is still refused; backup/undo remain
    byte-exact with audio analysis enabled.
 7. **MUSI-30 matrix alignment:** a `1.0.0`-pinned library structurally never sees an audio

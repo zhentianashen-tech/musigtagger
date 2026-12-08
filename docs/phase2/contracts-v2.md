@@ -54,6 +54,14 @@ Thresholds in D6 are **evaluator-owned** and are listed here only so the app kno
 be measured; the app does not implement or police them (it must not hard-code them into
 suggestion logic).
 
+**License labels (verified from MUSI-29 wheel metadata / MUSI-38 F8):** musicnn is
+**ISC**-licensed (`License: ISC` in the wheel metadata), not MIT. The LAION CLAP **music**
+checkpoint is **cc0-1.0** and lives only in the `laion_clap` package; the native
+`transformers` CLAP checkpoints are **apache-2.0** and are a *different* (general-audio)
+training target. The CLAP checkpoint/license choice therefore stays **open** (MUSI-38 F1) —
+an operator decision. This document keeps `audio.model` as the LAION CLAP music checkpoint
+and does **not** substitute a native `transformers` checkpoint.
+
 ---
 
 ## 2. Analysis-before-pure-suggest wiring
@@ -490,13 +498,23 @@ There is no discrepancy concept. Review states are the five frozen states
 
 **The application raises at most one review item per (track, facet) where the audio model
 *materially* disagrees with existing track evidence.** "Material" means the model's claim and
-the existing evidence map to **different tags that are not synonyms or aliases** of each
-other under the pinned taxonomy.
+the existing evidence map to **different canonical tags** under the pinned taxonomy, **and**
+the difference is **not** one of the binding paraphrase cases from the MUSI-30 matrix §5
+discrepancy rule (quoted here so the app implements them exactly):
 
 - **Synonym/alias folding is an app capability, not classification.** The app already
   resolves canonical labels and aliases (`TaxonomyService.tag_id_for_label`). If the model's
   tag and the existing tag resolve to the same id or are aliases of each other, that is a
   *paraphrase*, **not** a discrepancy, and **no** review item is raised.
+- **Ancestor–descendant hierarchy is paraphrase, not discrepancy.** If the model's tag and
+  the existing tag are in an ancestor–descendant relationship under the pinned taxonomy
+  (e.g. a genre parent vs. its child), that is a *paraphrase*, **not** a discrepancy, and
+  **no** review item is raised.
+- **High-confidence existing evidence only.** A review item is raised only when the existing
+  evidence meets the accepted high-confidence threshold; existing evidence below that
+  threshold does **not** trigger. The numeric definition of "high-confidence" is
+  `[UNRESOLVED — owned by Evaluation & Review Agent]` — the matrix leaves it open, so this
+  document assigns **no number**, and the leader must be asked before any code uses one.
 - **Exactly one item.** When a material discrepancy exists, the app emits a single review
   item for that (track, facet), not one per conflicting suggestion and not a merged
   "best guess". The item carries: the facet, the model's claim (`tag_id`, `confidence`,
@@ -522,6 +540,10 @@ discrepancy item is additive (a proposed v4 `review_items` table + a new event f
   evaluator counts/scopes "material discrepancy" for the D6 gates, and what fields it needs
   in the discrepancy event. The app proposes a minimal additive envelope; the evaluator owns
   the semantics.
+- `[UNRESOLVED — owned by Evaluation & Review Agent]` The **numeric high-confidence
+  threshold** that decides when existing evidence is strong enough to trigger a discrepancy
+  (§9.2). The matrix §5 leaves it open; no number is assigned here and the leader must be
+  asked before code uses one.
 
 ---
 
@@ -619,7 +641,7 @@ plan stay stable.
 | 4 | Structured discrepancy **proposed payload** (who computes material disagreement) | Tagging Engine Engineer (coordinated via parent) |
 | 5 | Cancellation granularity inside extraction/inference | Tagging Engine Engineer |
 | 6 | ~~Taxonomy `1.1.0` content~~ **settled**: per-facet `phase2_available` markers only (`genre`/`mood`/`activity` true; `era`/`origin`/`personal` false), `schema_version` 1, unchanged 160-tag vocabulary, **no `texture` facet** — see `taxonomy/taxonomy-1.1.0.json` | Tag Taxonomy Designer (accepted, MUSI-28) |
-| 7 | Discrepancy/audio **observations** + event fields the evaluator requires | Evaluation & Review Agent |
+| 7 | Discrepancy/audio **observations** + event fields the evaluator requires, including the **numeric high-confidence threshold** for existing evidence in §9.2 (open — no number assigned here) | Evaluation & Review Agent |
 | 8 | `taxonomy_repin` event necessity and envelope | Evaluation & Review Agent |
 | 9 | Cache fingerprint default (size+mtime vs content hash) | Integration decision (proposed default: size+mtime + opt-in `--verify-cache`) |
 | 10 | Model `manifest.json` exact schema | Integration decision (minimal shape proposed in §3.2) |
