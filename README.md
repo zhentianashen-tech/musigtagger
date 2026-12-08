@@ -156,6 +156,7 @@ status.
 ```
 CONTRACTS.md                 taxonomy / engine / application / observability contracts
 docs/APP.md                  application layer: workflow, safety design, limits
+docs/phase2/                 Phase 2 contracts-v2 proposal + implementation plan (review, no code)
 taxonomy/
   FORMAT.md                  taxonomy data format (schema_version 1)
   taxonomy-1.0.0.json        frozen Phase 1 vocabulary (the pinned version)
