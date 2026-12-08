@@ -83,20 +83,29 @@ them.
 - **Owner:** Application & Integration Engineer.
 - **Files:** `app/config.py` (add `feature_extractor_spec`, `audio_enabled`, `models_root`),
   `app/ingest.py` (`FeatureExtractor` protocol + `build_extractor` + run-once-per-track in
-  `scan()`), `app/__main__.py` (CLI `--feature-extractor`, `--audio`, `--models-root`),
+  `scan()`), a new `app/staging.py` (source MP3/FLAC/Ogg → bounded temporary WAV PCM before
+  `extract`, via a verified-local ffmpeg; cancellable, self-cleaning, never mutates the
+  source), `app/__main__.py` (CLI `--feature-extractor`, `--audio`, `--models-root`),
   a new `app/models.py` (manifest read + SHA-256 verify, no network).
 - **Tests:** extractor runs once per track and before every provider; `features=None` when
-  no extractor configured (Phase 1 unchanged); audio mode requires a `≥ 1.1.0` taxonomy pin
-  and `--audio` on a `1.0.0`-pinned library is a hard, explained error with no audio provider
-  run; audio mode with **missing or unverified weights completes on the first step whose
-  weights verify** (no fail-fast) and emits the one-line summary naming the unavailable
+  no extractor configured (Phase 1 unchanged); the source decode → WAV PCM staging runs once
+  per track, **before** `extract` and before any provider, writes only under the app temp
+  area (never the source tree or `protected_roots`), never mutates the source, and is removed
+  on success/error/cancel; an absent or unverifiable local decoder is an actionable error
+  (no automatic download); audio mode requires a `≥ 1.1.0` taxonomy pin and `--audio` on a
+  `1.0.0`-pinned library is a hard, explained error with no audio provider run; audio mode
+  with **missing or unverified weights completes on the first step whose weights verify**
+  (no fail-fast) and emits the one-line summary naming the unavailable
   `model@version@sha256`, the reason (absent vs. mismatch), the manual-placement path, and
   the step actually used; per-suggestion `source` carries the exact producing step
   (`audio.model` / `audio.model.musicnn` / `audio.dsp-rules`); unverified weights are
   **never loaded**; weights dir is content-addressed and never overwritten.
 - **Definition of done:** `audio_enabled=False` path is byte-for-byte Phase 1; opt-in audio
   path completes down the fallback chain with surfaced summary + provenance, and never loads
-  unverified weights.
+  unverified weights; source decode/staging is app-owned, cancellable, self-cleaning, writes
+  only outside the source tree and `protected_roots`, and never mutates the source; the
+  engine extractor stays read-only and WAV-PCM-only, and the app remains the sole audio
+  writer.
 
 ### U4 — Single discrepancy review item
 

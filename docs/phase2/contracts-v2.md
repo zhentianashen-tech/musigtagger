@@ -85,9 +85,11 @@ the pure provider call, once per track, and providers stay pure:
 class FeatureExtractor(Protocol):
     """Port: read + analyse one audio file, returning a descriptor with features.
 
-    This is the ONLY Phase 2 boundary where reading the audio file and running
-    model inference is allowed. It must not write audio files, write tags, write
-    the database, or emit events; it returns data only.
+    This is the ONLY Phase 2 boundary where running model inference over decoded
+    audio is allowed, and it is read-only and WAV-PCM-only: it consumes the
+    already-decoded PCM staged by the app ingest layer (see below) and never
+    decodes source formats itself. It must not write audio files, write tags,
+    write the database, or emit events; it returns data only.
     """
     def extract(self, descriptor: TrackDescriptor) -> TrackDescriptor: ...
 ```
@@ -113,9 +115,30 @@ When absent, the loop is byte-for-byte the Phase 1 path.
 `TrackDescriptor`, or `AudioFeatures` is required; Phase 1 providers continue to receive
 `features=None` when no extractor is configured.
 
-**Invariants preserved:** the extractor is a *reader*, not a writer. The sole audio-file
-**writer** remains the application's `ApplyService`/`BackupManager` (§8). An extractor that
-writes audio files is a contract violation, same as a provider that does.
+**Invariants preserved:** the engine extractor is a *reader*, not a writer, and is **read-only
+and WAV-PCM-only** — it consumes the decoded PCM staged by the app ingest layer and never
+decodes source formats itself. The app remains the **sole audio-file writer**: it writes the
+bounded temporary WAV PCM (below) and, on apply, the `ApplyService`/`BackupManager` (§8) path.
+An extractor that writes audio files is a contract violation, same as a provider that does.
+
+**Source decode → bounded temporary WAV PCM staging (app ingest layer).** Source MP3/FLAC/Ogg
+is not decoded by the engine. Before `AudioFeatureExtractor.extract` — and before any pure
+`suggest` call — the application ingest layer decodes each source file into a **bounded,
+temporary WAV PCM** staging file via a **verified local decoder capability** (**ffmpeg**,
+detected and version-checked at startup in the same verified-local pattern as model weights
+and the NCM decoder; it is a **local** capability, **not an automatic download and not a
+universal assumption** — an absent or unverifiable decoder is an actionable error, mirroring
+the existing missing-NCM-decoder handling). The staging is:
+
+- **local** — decode runs on-machine, never through a network service;
+- **cancellable** — a track-level cancellation request aborts the decode and removes the
+  staged file;
+- **self-cleaning** — the staged WAV is removed on success, error, or cancel (best-effort,
+  so no staged file is left behind);
+- **bounded and out-of-the-way** — it is written only under the app's own temporary area,
+  **outside** the source tree and **outside** `protected_roots`;
+- **non-mutating** — the conversion never mutates the source file; the source stays
+  read-only throughout and the staged WAV is discarded after extraction.
 
 **Unresolved interface fields:**
 
