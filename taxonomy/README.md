@@ -1,9 +1,14 @@
 # Taxonomy
 
-Music Tagger tag taxonomy — versioned structured data. **Current version: `1.0.0` (frozen).**
-Downstream layers (loader, engine, application, evaluation) must pin `1.0.0` via
-`TaxonomyLoader.load(directory, version='1.0.0')` and refuse versions outside their
-supported set.
+Music Tagger tag taxonomy — versioned structured data. **Released versions:
+`1.0.0` (frozen) and `1.1.0` (frozen).**
+Downstream layers (loader, engine, application, evaluation) must pin the version
+they support via `TaxonomyLoader.load(directory, version=...)` and refuse versions
+outside their supported set. Phase 1 layers pin `1.0.0`. `1.1.0` (MUSI-28) adds
+only the per-facet `phase2_available` extension — the vocabulary is unchanged —
+and a library adopts it only through an explicit opt-in re-pin, never
+automatically; existing `1.0.0` libraries stay fully usable with their history
+preserved.
 
 This directory is data and policy only. Loader/schema implementation lives in
 `src/musigtagger/contracts/taxonomy.py` (scaffold, MUSI-6).
@@ -13,6 +18,7 @@ This directory is data and policy only. Loader/schema implementation lives in
 | File | Purpose |
 |---|---|
 | `taxonomy-1.0.0.json` | The v1.0.0 taxonomy document. Named per the loader's `taxonomy-<version>.json` discovery pattern. |
+| `taxonomy-1.1.0.json` | The v1.1.0 taxonomy document: identical vocabulary plus per-facet Phase 2 `phase2_available` markers (MUSI-28). |
 | `CHANGELOG.md` | Version history; every change traceable to a human decision or a documented refinement. |
 
 ## Document format
@@ -35,8 +41,9 @@ the vocabulary:
   narrow, query-time parent imputation, scheme-generated `origin.lang-<iso639-3>` values.
 - `versioning_policy` — bump table and the consumer pinning requirement.
 
-Facet and tag records also carry extension fields the loader ignores (cardinality
-guardrails, phase outlook notes, `native_language`). These matter: **`Taxonomy.dumps()`
+Facet and tag records also carry extension fields the loader ignores
+(cardinality guardrails, phase outlook notes, the `1.1.0` `phase2_available`
+availability markers, `native_language`). These matter: **`Taxonomy.dumps()`
 round-trips only loader-known keys, so a loader dump is lossy — the committed JSON file is
 the canonical source, not any serialized `Taxonomy` object.**
 

@@ -6,6 +6,99 @@ refinement** (R#, designer judgment within the v0 proposal's own rules).
 
 The format of this file: one section per released version, newest first.
 
+## 1.1.0 — 2026-12-08 (frozen)
+
+Phase 2 availability release. Supersedes `1.0.0`, which remains fully supported
+and is the version all existing Phase 1 consumers pin. Design and leader
+approval: MUSI-19 (thread 01a1ec9e-170e-7a38-8382-9a838e2fed41); scope: parent
+MUSI-27; published by MUSI-28. Machine verification of the release delta:
+`tests/test_taxonomy_1_1_0.py`.
+
+### The only change: per-facet Phase 2 availability markers
+
+Each facet gains an explicit boolean `phase2_available` — permission for an
+audio-derived (content-based) provider to suggest **existing** tags from that
+facet. It is permission, not coverage or accuracy, and it never bypasses review:
+
+| Facet | `phase2_available` | Approved rationale (MUSI-19) |
+|---|---:|---|
+| `genre` | true | Matches the existing `phase2_outlook`: an audio classifier may suggest the same canonical genre ids; only the source changes. (Scope note: shipping an actual audio genre classifier remains a separately approved product/engine decision — availability is permission only.) |
+| `mood` | true | Primary Phase 2 beneficiary (valence/energy/tempo → reviewable mood suggestions) over the existing 16-tag vocabulary. |
+| `era` | false | Audio cannot establish release time reliably (reissues, covers, remasters); era stays metadata-derived. |
+| `activity` | true | Tempo/energy/danceability may support weak, human-confirmed activity suggestions over the existing 10-tag vocabulary. |
+| `origin` | false | Geography, cultural origin, and language must not be inferred from weak musical correlations. |
+| `personal` | false | User-owned open set: providers neither invent nor select personal tags (CONTRACTS.md §2, item 5 prohibition stands). |
+
+### Unchanged — and why
+
+- **Vocabulary is untouched**: no tags added, renamed, removed, or deprecated;
+  no hierarchy, cardinality, alias, or open-set changes. All 160 tags (genre 97,
+  mood 16, era 8, activity 10, origin 29; `personal` intentionally unseeded),
+  every label, alias, parent, and every `phase1_available` value are identical
+  to `1.0.0`. (MUSI-19's issue text carried a wrong "mood/activity are empty"
+  premise; the frozen `1.0.0` document — which already holds 16 mood and 10
+  activity tags — is authoritative, so `1.1.0` needs no new mood/activity
+  vocabulary.)
+- `phase1_available` keeps its metadata-only meaning and values: genre true,
+  mood false, era true, activity false, origin true, personal true. Reusing or
+  redefining that field as generic availability was rejected; a **missing**
+  `phase2_available` marker (as in `1.0.0`) is likewise **not** permission —
+  audio providers abstain from a facet unless the pinned document marks it
+  available.
+
+### Recorded interpretations (leader-approved, stated here as required)
+
+- **MINOR is a recorded interpretation, not a pre-existing FORMAT.md bump
+  row.** The FORMAT.md table names tags (PATCH), facets (MINOR), and
+  renames/removals (MAJOR) but no availability-marker row. This release adds a
+  new cross-facet capability declaration — additive, backward-compatible, with
+  no stored-tag remapping — so MINOR is the smallest safe bump. It is recorded
+  here rather than presented as an enumerated rule.
+- **`phase2_available` is a designer-owned optional facet extension under
+  `schema_version: 1`** (leader-approved classification), in the same tolerated
+  position as `cardinality` and `phase2_outlook`: the schema-1 loader reads only
+  known facet keys, so the document loads with **no loader or SQLite schema
+  change**. Unknown top-level fields remain a non-mechanism; nothing here
+  migrates through one.
+
+### Known limitation (deliberate, disclosed)
+
+The current loader does not expose or enforce the marker: `TaxonomyFacet` has
+no `phase2_available` attribute, and `Taxonomy.dumps()` round-trips only
+loader-known keys, dropping it. `1.1.0` therefore **declares** the capability;
+the engine owns the static Phase 2 allowlist and all feature→tag behavior, and
+**the committed JSON file is the artifact of record** — never a `dumps()`
+output. Loader-enforced availability, if ever wanted, is a separately approved
+format/contract revision.
+
+### Boundary rules (unchanged, restated)
+
+The taxonomy contains no provenance, thresholds, feature bands, model names,
+confidence formulas, or feature→tag mappings; those are engine concerns.
+`true` never authorizes an unlisted tag, automatic acceptance, or automatic
+file writing. `false` means audio providers emit nothing for that facet even
+though its tags remain valid from permitted sources. Review, backups,
+byte-exact undo, and all writer invariants are unchanged.
+
+### Compatibility implications for downstream
+
+- **No automatic re-pin.** Existing libraries stay on `1.0.0` and remain fully
+  usable. Adopting Phase 2 requires an explicit, application-supported
+  per-library re-pin to `1.1.0` (application-engineering item under MUSI-27):
+  load exactly `1.1.0`, validate every persisted canonical/applied tag id
+  against it (no remap expected — vocabulary unchanged), then update
+  `library_meta('taxonomy_version')`; historical suggestions, review outcomes,
+  and events keep their original version pins.
+- The engine (`PINNED_TAXONOMY_VERSION`, `src/musigtagger/engine/metadata.py`),
+  the app (`PHASE1_TAXONOMY_VERSION`,
+  `src/musigtagger/app/taxonomy_service.py`), and the CLI pin
+  (`src/musigtagger/suggest.py`) continue to pin `1.0.0`; this release changes
+  none of them. Consumers with version allowlists must explicitly add `1.1.0`
+  when they adopt it.
+- Release bookkeeping in the document itself: `version`, `released`,
+  `supersedes`, `frozen_by`, and one appended `description` sentence are the
+  only non-facet field changes; `status` stays `frozen`.
+
 ## 1.0.0 — 2026-11-17 (frozen)
 
 First frozen version. Supersedes `0.1.0-draft` (Taxonomy Proposal v0, MUSI-3).
