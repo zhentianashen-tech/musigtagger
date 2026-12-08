@@ -427,22 +427,42 @@ class HybridCliGuiE2ETests(CliTestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(self.context.store.suggestions_with_status(("suggested",))), 4)
 
-        # CLI triage: accept one genre, edit the other, reject one era.
+        # CLI triage only: accept one genre, reject one era. The other genre and
+        # era are left untouched for the operator's final GUI pass.
         genre_ids = self.suggestion_ids("genre.hip-hop")
         era_ids = self.suggestion_ids("era.1990s")
         self.run_cli("review", "accept", str(genre_ids[0]))
-        self.run_cli("review", "edit", str(genre_ids[1]), "--tag-id", "genre.funk")
         self.run_cli("review", "reject", str(era_ids[0]))
 
-        # GUI: inspect the queue and accept the remaining era suggestion.
+        # GUI final pass: inspect the queue (source/confidence/evidence visible),
+        # make a same-facet edit, and accept the remaining era suggestion.
         app = WebApp(self.context)
         html = app.handle_get("/", {}).text
         self.assertIn("Music Tagger", html)
-        response = app.handle_post(
+        self.assertIn("conf 0.90 · test.stub", html)  # source + confidence visible
+        self.assertIn("stub evidence", html)  # evidence visible
+
+        edit_response = app.handle_post(
+            "/review",
+            {"id": [str(genre_ids[1])], "action": ["edit"], "tag_id": ["genre.funk"]},
+        )
+        self.assertEqual(edit_response.status, 303)
+        edited = self.context.store.get_suggestion(genre_ids[1])
+        self.assertEqual(edited["status"], "edited")
+        self.assertEqual(edited["final_tag_id"], "genre.funk")
+
+        accept_response = app.handle_post(
             "/review", {"id": [str(era_ids[1])], "action": ["accept"]}
         )
-        self.assertEqual(response.status, 303)
+        self.assertEqual(accept_response.status, 303)
         self.assertEqual(self.context.store.get_suggestion(era_ids[1])["status"], "accepted")
+
+        # The GUI queue shows the edited result (label + status) after the pass.
+        edited_html = app.handle_get("/", {"status": ["edited"]}).text
+        self.assertIn("edited", edited_html)
+        self.assertIn("Funk", edited_html)
+        self.assertIn("conf 0.90 · test.stub", edited_html)
+        self.assertIn("stub evidence", edited_html)
 
         originals = {
             row["path"]: Path(row["path"]).read_bytes()
@@ -452,7 +472,7 @@ class HybridCliGuiE2ETests(CliTestCase):
         # Explicit apply through the GUI.
         self.assertEqual(app.handle_post("/apply", {}).status, 303)
         applied = self.context.store.suggestions_with_status(("applied",))
-        self.assertEqual(len(applied), 3)  # accept + edited + gui-accept
+        self.assertEqual(len(applied), 3)  # accepted genre + edited genre + accepted era
         batch = self.context.store.list_batches()[0]
         self.assertEqual(batch["status"], "completed")
 
