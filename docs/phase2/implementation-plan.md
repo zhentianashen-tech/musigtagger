@@ -83,32 +83,51 @@ them.
 - **Owner:** Application & Integration Engineer.
 - **Files:** `app/config.py` (add `feature_extractor_spec`, `audio_enabled`, `models_root`),
   `app/ingest.py` (`FeatureExtractor` protocol + `build_extractor` + run-once-per-track in
-  `scan()`), `app/__main__.py` (CLI `--feature-extractor`, `--audio`, `--models-root`),
+  `scan()`), a new `app/staging.py` (source MP3/FLAC/Ogg → bounded temporary WAV PCM before
+  `extract`, via a verified-local ffmpeg; cancellable, self-cleaning, never mutates the
+  source), `app/__main__.py` (CLI `--feature-extractor`, `--audio`, `--models-root`),
   a new `app/models.py` (manifest read + SHA-256 verify, no network).
 - **Tests:** extractor runs once per track and before every provider; `features=None` when
-  no extractor configured (Phase 1 unchanged); audio mode requires a `≥ 1.1.0` taxonomy pin
-  and `--audio` on a `1.0.0`-pinned library is a hard, explained error with no audio provider
-  run; audio mode with **missing or unverified weights completes on the first step whose
-  weights verify** (no fail-fast) and emits the one-line summary naming the unavailable
+  no extractor configured (Phase 1 unchanged); the source decode → WAV PCM staging runs once
+  per track, **before** `extract` and before any provider, writes only under the app temp
+  area (never the source tree or `protected_roots`), never mutates the source, and is removed
+  on success/error/cancel; an absent or unverifiable local decoder is an actionable error
+  (no automatic download); audio mode requires a `≥ 1.1.0` taxonomy pin and `--audio` on a
+  `1.0.0`-pinned library is a hard, explained error with no audio provider run; audio mode
+  with **missing or unverified weights completes on the first step whose weights verify**
+  (no fail-fast) and emits the one-line summary naming the unavailable
   `model@version@sha256`, the reason (absent vs. mismatch), the manual-placement path, and
   the step actually used; per-suggestion `source` carries the exact producing step
   (`audio.model` / `audio.model.musicnn` / `audio.dsp-rules`); unverified weights are
   **never loaded**; weights dir is content-addressed and never overwritten.
 - **Definition of done:** `audio_enabled=False` path is byte-for-byte Phase 1; opt-in audio
   path completes down the fallback chain with surfaced summary + provenance, and never loads
-  unverified weights.
+  unverified weights; source decode/staging is app-owned, cancellable, self-cleaning, writes
+  only outside the source tree and `protected_roots`, and never mutates the source; the
+  engine extractor stays read-only and WAV-PCM-only, and the app remains the sole audio
+  writer.
 
 ### U4 — Single discrepancy review item
 
 - **Owner:** Application & Integration Engineer.
 - **Files:** `app/review.py` (or a new `app/discrepancy.py`) + store methods for a new
   `review_items` table (schema in U6) + `app/events.py` (additive `discrepancy` event).
-- **Tests:** synonym/alias-equivalent claims raise **no** item; a material disagreement
-  raises **exactly one** item per (track, facet); multiple sources on the same facet collapse
-  to one item; the five review states are unchanged.
-- **Definition of done:** alias folding uses `TaxonomyService.tag_id_for_label` only (no
-  classification in the app); the engine-owned payload (field #4) is consumed, not
-  re-derived.
+- **Tests:** synonym/alias-equivalent claims raise **no** item; ancestor–descendant claims
+  (a genre parent vs. its child) raise **no** item; embedding-similarity ≥ τ equivalent
+  claims raise **no** item (once τ and embedding scope are operator-pinned); a material
+  disagreement with existing evidence at stored `suggestions.confidence` **0.70 raises
+  exactly one item** and **0.69 raises none** (inclusive boundary); **no existing evidence
+  raises none**; after all paraphrase exclusions, a remaining material disagreement raises
+  **exactly one** item per (track, facet); multiple sources on the same facet collapse to
+  one item; the five review states are unchanged.
+- **Definition of done:** alias and ancestor–descendant folding uses
+  `TaxonomyService.tag_id_for_label` + the taxonomy hierarchy only (no classification in the
+  app); the operator-approved existing-evidence threshold (stored `suggestions.confidence ≥
+  0.70`, inclusive — contracts-v2 §9.2) is applied and kept distinct from the D3
+  audio-confidence cap; the embedding-similarity ≥ τ exclusion is consumed from the
+  evaluator-owned definition once the operator pins τ/embedding scope; the engine-owned
+  payload (field #4) is consumed, not re-derived; **U4 does not claim a complete
+  material-discrepancy rule until the operator decides τ/embedding scope.**
 
 ### U5 — Per-library taxonomy `1.1.0` re-pin
 
@@ -193,8 +212,12 @@ them.
    works.
 4. **Re-pin e2e:** upgrade `1.0.0` → `1.1.0`, confirm historical rows keep `1.0.0`, new rows
    use `1.1.0`, and `taxonomy_repin` is emitted.
-5. **Discrepancy e2e:** a track whose embedded genre materially disagrees with the audio
-   claim yields exactly one review item; an alias-only disagreement yields none.
+5. **Discrepancy e2e:** a track whose embedded genre materially disagrees with a
+   high-confidence audio claim yields exactly one review item; an alias-only disagreement
+   yields none; an ancestor–descendant-only disagreement (genre parent vs. child) yields
+   none; an embedding-similarity ≥ τ equivalence yields none (once τ is operator-pinned);
+   existing evidence at stored `suggestions.confidence` **0.70 yields one item** and **0.69
+   yields none**; a track with **no existing evidence yields none**.
 6. **Safety e2e:** a write aimed at `protected_roots` is still refused; backup/undo remain
    byte-exact with audio analysis enabled.
 7. **MUSI-30 matrix alignment:** a `1.0.0`-pinned library structurally never sees an audio
