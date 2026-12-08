@@ -15,9 +15,14 @@ owned by the Tag Taxonomy Designer.
 `taxonomy/taxonomy-0.1.0-draft.json` is the v0 document from Taxonomy Proposal
 v0 (MUSI-3), encoded here so the loader is exercised.
 `taxonomy/taxonomy-1.0.0.json` is the frozen Phase 1 vocabulary (MUSI-5) and is
-the version consumers pin. It dropped in with **no schema change**: the loader
-reads the version from the document, and `schema_version` stays `1`.
-Both files coexist because discovery is by filename and selection is by the
+the version Phase 1 consumers pin. It dropped in with **no schema change**: the
+loader reads the version from the document, and `schema_version` stays `1`.
+`taxonomy/taxonomy-1.1.0.json` (MUSI-28) adds the approved Phase 2 availability
+extension (`phase2_available`, below) with the vocabulary unchanged; it too
+loads under `schema_version: 1` with no loader change. A library moves from
+`1.0.0` to `1.1.0` only through an explicit, opt-in re-pin — never
+automatically.
+All files coexist because discovery is by filename and selection is by the
 pinned `version`, not by a "latest" ordering.
 
 ## Top-level document
@@ -66,9 +71,21 @@ migration mechanism: structural additions bump `schema_version`.
 | `label` | string | required | Non-empty display label. |
 | `description` | string | `""` | Optional prose. |
 | `phase1_available` | boolean | `true` | Whether the facet can receive suggestions from Phase 1 metadata. Empty-but-available is a valid state, not a broken one. |
+| `phase2_available` | boolean | *(designer extension)* | Phase 2 (audio-derived) suggestion availability: whether a content-based provider may suggest **existing** tags from this facet. Permission, not coverage or accuracy. An optional designer-owned facet extension introduced by `1.1.0` — the schema-1 loader ignores it (see the extension note below). **Absent means not permitted**; a missing marker is never implicit permission. |
 | `hierarchy` | boolean | `false` | Whether tags in this facet may declare a `parent`. |
 | `max_depth` | integer | `1` | Maximum tag depth. `1` = flat (root tags only), `2` = root + child. Must be `1` when `hierarchy` is false. |
 | `open_set` | boolean | `false` | `true` for the `personal` facet: users create tags at runtime and the taxonomy does not enumerate them. An `open_set` facet cannot be hierarchical. |
+
+Unknown facet fields are tolerated by the loader and are **not** a migration
+mechanism (the same rule as unknown top-level fields). They are designer-owned
+extensions — `cardinality`, `phase2_outlook`, and `phase2_available` are the
+committed examples — whose meaning is documented in `README.md` and
+`CHANGELOG.md`, not in this schema. Because `Taxonomy.dumps()` emits only the
+loader-known keys above, extension fields do **not** round-trip: for them the
+committed JSON file is authoritative, and `1.1.0` availability is therefore
+*declared*, not *loader-enforced* (`TaxonomyFacet` exposes no such attribute).
+Loader-enforced availability, if ever wanted, is a separately approved
+format/contract revision.
 
 ## Tag object
 
