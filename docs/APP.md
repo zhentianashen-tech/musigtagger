@@ -26,10 +26,35 @@ python -m musigtagger.app \
 # 2. or drive the same workflow from the shell
 python -m musigtagger.app --library-root ~/Music/import-converted scan
 python -m musigtagger.app status
+
+# review queue: list / show / accept / edit / reject (single suggestions)
+python -m musigtagger.app review list --status suggested --facet genre \
+  --min-confidence 0.70 --limit 25 --offset 0
+python -m musigtagger.app review show 812
+python -m musigtagger.app review accept 812 --reason "checked"
+python -m musigtagger.app review edit 813 --tag-id genre.funk --reason "more specific"
+python -m musigtagger.app review reject 814 --reason "incorrect"
+
+# batch triage: per track, or the whole filtered queue
+python -m musigtagger.app review accept --track 42
+python -m musigtagger.app review reject --all --facet era
+
+# preview a write without touching audio, then apply / undo
+python -m musigtagger.app apply --dry-run
 python -m musigtagger.app apply
 python -m musigtagger.app undo --batch 1
 python -m musigtagger.app history
 ```
+
+Every command also accepts `--json` for a single stable JSON object on stdout
+(`schema_version: 1`, a `command` field, and either `suggestions` + pagination
+for `list`, a `suggestion` + `transition` for single review actions, or an
+`apply`/`undo` result). Errors go to stderr as `{schema_version, error: {code,
+message}}` and the process exits non-zero. Suggestion ids are the stored
+numeric review ids (`show` prints them), not track ids; a single review command
+never writes audio — only `apply` does, with backups and byte-exact undo. The
+CLI and the web app share the same `ReviewService`/store, so triage can start in
+the shell and finish in the GUI (or vice versa).
 
 Every command accepts `--db`, `--backup-dir`, `--events`, `--taxonomy-dir`,
 `--taxonomy-version`, `--language`, `--protect PATH` (repeatable), and

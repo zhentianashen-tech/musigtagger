@@ -435,6 +435,49 @@ class LibraryStore:
             ).fetchall()
         return rows, total
 
+    def queue_suggestions(
+        self,
+        *,
+        statuses: Sequence[str] = ("suggested",),
+        facet: str | None = None,
+        min_confidence: float | None = None,
+        query: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[sqlite3.Row], int]:
+        """Return one page of suggestions (with track fields) plus a total count.
+
+        Ordered deterministically by track path, then track id, then tag id, then
+        suggestion id so the CLI/JSON view is stable for automation.
+        """
+        where, parameters = self._queue_where(
+            statuses=statuses,
+            facet=facet,
+            min_confidence=min_confidence,
+            query=query,
+        )
+        with self._lock:
+            total = int(
+                self._execute(
+                    "SELECT COUNT(*) FROM suggestions s JOIN tracks t "
+                    f"ON t.id = s.track_id WHERE {where}",
+                    parameters,
+                ).fetchone()[0]
+            )
+            sql = (
+                "SELECT s.*, t.path AS track_path, t.title AS track_title, "
+                "t.artist AS track_artist, t.album AS track_album, "
+                "t.format AS track_format "
+                "FROM suggestions s JOIN tracks t ON t.id = s.track_id "
+                f"WHERE {where} ORDER BY t.path, s.track_id, s.tag_id, s.id"
+            )
+            if limit is not None:
+                sql += " LIMIT ? OFFSET ?"
+                rows = self._execute(sql, (*parameters, limit, offset)).fetchall()
+            else:
+                rows = self._execute(sql, parameters).fetchall()
+        return rows, total
+
     def queue_track_ids(
         self,
         *,
