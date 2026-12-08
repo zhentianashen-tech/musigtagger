@@ -105,18 +105,20 @@ them.
   `review_items` table (schema in U6) + `app/events.py` (additive `discrepancy` event).
 - **Tests:** synonym/alias-equivalent claims raise **no** item; ancestor–descendant claims
   (a genre parent vs. its child) raise **no** item; embedding-similarity ≥ τ equivalent
-  claims raise **no** item (once τ and embedding scope are operator-pinned); existing
-  evidence below the accepted high-confidence threshold raises **no** item; a material
-  disagreement with high-confidence existing evidence raises **exactly one** item per
-  (track, facet); multiple sources on the same facet collapse to one item; the five review
-  states are unchanged.
+  claims raise **no** item (once τ and embedding scope are operator-pinned); a material
+  disagreement with existing evidence at stored `suggestions.confidence` **0.70 raises
+  exactly one item** and **0.69 raises none** (inclusive boundary); **no existing evidence
+  raises none**; after all paraphrase exclusions, a remaining material disagreement raises
+  **exactly one** item per (track, facet); multiple sources on the same facet collapse to
+  one item; the five review states are unchanged.
 - **Definition of done:** alias and ancestor–descendant folding uses
   `TaxonomyService.tag_id_for_label` + the taxonomy hierarchy only (no classification in the
-  app); the high-confidence threshold and the embedding-similarity ≥ τ exclusion are
-  consumed from the evaluator-owned definitions (contracts-v2 §9.2), never hard-coded; the
-  engine-owned payload (field #4) is consumed, not re-derived; **U4 does not claim a
-  complete material-discrepancy rule until the operator decides τ/embedding scope and the
-  existing-evidence threshold.**
+  app); the operator-approved existing-evidence threshold (stored `suggestions.confidence ≥
+  0.70`, inclusive — contracts-v2 §9.2) is applied and kept distinct from the D3
+  audio-confidence cap; the embedding-similarity ≥ τ exclusion is consumed from the
+  evaluator-owned definition once the operator pins τ/embedding scope; the engine-owned
+  payload (field #4) is consumed, not re-derived; **U4 does not claim a complete
+  material-discrepancy rule until the operator decides τ/embedding scope.**
 
 ### U5 — Per-library taxonomy `1.1.0` re-pin
 
@@ -205,7 +207,8 @@ them.
    high-confidence audio claim yields exactly one review item; an alias-only disagreement
    yields none; an ancestor–descendant-only disagreement (genre parent vs. child) yields
    none; an embedding-similarity ≥ τ equivalence yields none (once τ is operator-pinned);
-   existing evidence below the accepted high-confidence threshold yields none.
+   existing evidence at stored `suggestions.confidence` **0.70 yields one item** and **0.69
+   yields none**; a track with **no existing evidence yields none**.
 6. **Safety e2e:** a write aimed at `protected_roots` is still refused; backup/undo remain
    byte-exact with audio analysis enabled.
 7. **MUSI-30 matrix alignment:** a `1.0.0`-pinned library structurally never sees an audio

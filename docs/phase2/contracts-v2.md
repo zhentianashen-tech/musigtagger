@@ -519,14 +519,12 @@ discrepancy rule:
   complete material-discrepancy rule** — the exclusion stays open and is not silently
   retired.
 - **High-confidence existing evidence only.** A review item is raised only when the existing
-  evidence meets the accepted high-confidence threshold; existing evidence below that
-  threshold does **not** trigger. This threshold applies to the **existing** evidence's own
-  stored confidence and is **distinct from** the engine's D3 audio-confidence cap of 0.70,
-  which caps the audio model's *emitted* confidence and does **not** set the
-  existing-evidence cutoff. The numeric definition of "high-confidence" is
-  `[UNRESOLVED — owned by Evaluation & Review Agent]` — the matrix leaves it open, and the
-  evaluator's `≥ 0.70` reading is a **proposal, not accepted**; this document assigns **no
-  number**, and the leader must be asked before any code uses one.
+  evidence's stored `suggestions.confidence` is **≥ 0.70 (inclusive)** — the operator-approved
+  cutoff. Existing evidence below 0.70 does **not** trigger (0.69 is below the cutoff; 0.70
+  triggers). This threshold applies to the **existing** evidence's own stored confidence and
+  is **distinct from** the engine's D3 audio-confidence cap of 0.70, which caps the audio
+  model's *emitted* confidence and does **not** set the existing-evidence cutoff — the two
+  0.70 values are independent decisions.
 - **Exactly one item.** When a material discrepancy exists, the app emits a single review
   item for that (track, facet), not one per conflicting suggestion and not a merged
   "best guess". The item carries: the facet, the model's claim (`tag_id`, `confidence`,
@@ -552,11 +550,6 @@ discrepancy item is additive (a proposed v4 `review_items` table + a new event f
   evaluator counts/scopes "material discrepancy" for the D6 gates, and what fields it needs
   in the discrepancy event. The app proposes a minimal additive envelope; the evaluator owns
   the semantics.
-- `[UNRESOLVED — owned by Evaluation & Review Agent]` The **numeric high-confidence
-  threshold** that decides when existing evidence is strong enough to trigger a discrepancy
-  (§9.2). The matrix §5 leaves it open; the evaluator's `≥ 0.70` proposal is **not
-  accepted**; no number is assigned here and the leader must be asked before code uses one.
-  This cutoff is **distinct from** the engine's D3 audio-confidence cap of 0.70.
 - `[UNRESOLVED — owned by Evaluation & Review Agent]` The **embedding-similarity ≥ τ
   paraphrase exclusion** (§9.2): the τ threshold value and the embedding model/scope. The
   matrix leaves τ open and the app cannot compute embedding similarity today, so U4 cannot
@@ -658,7 +651,7 @@ plan stay stable.
 | 4 | Structured discrepancy **proposed payload** (who computes material disagreement) | Tagging Engine Engineer (coordinated via parent) |
 | 5 | Cancellation granularity inside extraction/inference | Tagging Engine Engineer |
 | 6 | ~~Taxonomy `1.1.0` content~~ **settled**: per-facet `phase2_available` markers only (`genre`/`mood`/`activity` true; `era`/`origin`/`personal` false), `schema_version` 1, unchanged 160-tag vocabulary, **no `texture` facet** — see `taxonomy/taxonomy-1.1.0.json` | Tag Taxonomy Designer (accepted, MUSI-28) |
-| 7 | Discrepancy/audio **observations** + event fields the evaluator requires, including the **numeric high-confidence threshold** for existing evidence and the **embedding-similarity ≥ τ** paraphrase exclusion in §9.2 (both open — no numbers assigned here) | Evaluation & Review Agent |
+| 7 | Discrepancy/audio **observations** + event fields the evaluator requires. The **numeric high-confidence threshold** for existing evidence is **settled** at stored `suggestions.confidence ≥ 0.70` (inclusive); the **embedding-similarity ≥ τ** paraphrase exclusion in §9.2 remains open (no τ assigned) | Evaluation & Review Agent |
 | 8 | `taxonomy_repin` event necessity and envelope | Evaluation & Review Agent |
 | 9 | Cache fingerprint default (size+mtime vs content hash) | Integration decision (proposed default: size+mtime + opt-in `--verify-cache`) |
 | 10 | Model `manifest.json` exact schema | Integration decision (minimal shape proposed in §3.2) |
