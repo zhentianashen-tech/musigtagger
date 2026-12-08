@@ -48,6 +48,7 @@ them; it only specifies how the application layer carries them out.
 | D6 | Evaluation gates (binding thresholds): audio-proxy agreement **≥ 75%**, combined **≥ 85%**, post-deployment **human-outcome calibration**, and **repeatability** within a pinned model/runtime/device configuration. | MUSI-30 |
 | D7 | Taxonomy **1.0.0 remains fully operational**; **1.1.0 is a per-library opt-in re-pin** that must preserve historical suggestions/events. | MUSI-27 / this issue |
 | D8 | This stage proposes **model download / manual placement only**; **no automatic acquisition** of weights. | this issue |
+| D9 | **Missing or unverified weights → fallback down the approved chain** (CLAP primary → musicnn fallback → deterministic DSP floor, landing on `audio.dsp-rules`), **surfaced, never silent** — day-one shipped behaviour. | MUSI-21 rev-2 Q4; MUSI-30 acceptance matrix; MUSI-27 parent |
 
 Thresholds in D6 are **evaluator-owned** and are listed here only so the app knows they will
 be measured; the app does not implement or police them (it must not hard-code them into
@@ -162,21 +163,44 @@ The app reads the manifest to verify a placement; it never interprets `source_ur
 displaying it to the operator.
 
 **Checksum verification:** before first use of a weights directory, the app recomputes
-SHA-256 of the weights file and compares it to the manifest. A mismatch is a **hard error**
-naming the expected vs. actual digest and the manual-placement path; it never proceeds with
-unverified weights and never mutates the pinned directory.
+SHA-256 of the weights file and compares it to the manifest. A mismatch means the weights
+are **never used** and the pinned directory is **never mutated**; the affected provider is
+then treated as **unavailable**, and the same fallback + surfacing in the missing-weight
+behaviour below applies. There is **one rule** for "absent" and "corrupt/partial" weights
+alike: verification fails → provider unavailable → fallback down the chain → surfaced
+summary + provenance. The app never proceeds with unverified weights under any circumstance.
 
-**Missing-weight behaviour (this is the important part):** audio analysis is opt-in (§3.3).
-When a run requests audio analysis but the required weights are absent:
+**Missing-weight behaviour (this is the important part):** audio analysis is opt-in (§4).
+When a run requests audio analysis but the CLAP weights are **absent or fail verification**,
+the run **does not fail fast** — it proceeds down the approved fallback chain (binding
+D1/D9):
 
-- The run **fails fast** with one clear, actionable error naming the missing
-  `model@version@sha256` and the manual-placement path (and the optional `fetch` proposal
-  from §9, marked as not-yet-available).
-- The run **does not silently downgrade** to metadata-only. A silent downgrade would change
-  which suggestions are produced and would corrupt the evaluation gates (D6). The operator
-  is instead given the two real choices: place the weights, or run the metadata-only path
-  (the Phase 1 default, which always works).
-- The run **does not auto-download** weights as a side effect (binding D8).
+- **Chain:** LAION CLAP zero-shot (`audio.model`) → musicnn fallback → deterministic DSP
+  floor (no weights). The run lands on the first available step; when the CLAP weights are
+  unavailable the producing provider is surfaced as `audio.dsp-rules`, which is **day-one
+  shipped behaviour** (MUSI-21 rev-2 Q4; MUSI-30 matrix).
+- **Outcomes available to the operator:**
+  1. **Place the weights** — full chain (CLAP primary → musicnn → DSP floor).
+  2. **Run metadata-only** (the default) — always available, no audio analysis.
+  3. **Run `--audio` without weights** — completes on `audio.dsp-rules`, visibly labeled as
+     such.
+- **No silent downgrade (the preserved kernel).** The run must **surface** which path
+  produced the suggestions, so the evaluation gates (D6) are never corrupted by a hidden
+  fallback:
+  - a **one-line run summary** names the unavailable `model@version@sha256`, the reason
+    (absent vs. verification mismatch), the manual-placement path, and the provider actually
+    used (the MUSI-30 matrix check);
+  - **per-suggestion provenance** carries the producing provider — `source=audio.dsp-rules`
+    when the fallback produced the suggestion (the `source` field already exists on
+    `TagSuggestion`);
+  - the **run record** persists the actual providers/models and analysis configuration used,
+    so repeatability (pinned configuration) and per-provider agreement reflect real
+    behaviour;
+  - a run that requested audio but produced **no** audio-derived suggestions must never be
+    presented as an audio run, and metadata-only suggestions must never silently stand in
+    for audio ones.
+- **No auto-download** of weights as a side effect (binding D8). The run never hits the
+  network to obtain a model.
 
 **Config delta (additive):** `models_root: Path`, and the audio-mode flag below.
 
@@ -204,8 +228,10 @@ Phase 1 is metadata-only by construction; the default provider wiring is
 - **Run record:** an audio run persists the **analysis configuration** that produced its
   results — model id, model version, weights SHA-256, and the runtime/device identifier —
   so repeatability (D6) can be verified. This lives in the proposed v4 `runs` table (§6).
-- **Weights prerequisite:** enabling audio without weights present triggers the fail-fast in
-  §3.2 (no silent downgrade).
+- **Weights prerequisite:** enabling audio when weights are absent or fail verification
+  follows §3.2 — the run completes on the first available fallback step (`audio.dsp-rules`
+  floor), surfaced by the one-line summary + per-suggestion provenance + run record. There is
+  no fail-fast and no silent downgrade; unverified weights are never loaded.
 
 **Backward compatibility:** `audio_enabled=False` (the default) changes nothing; existing
 libraries, events, and tests run exactly as today.
@@ -215,6 +241,12 @@ libraries, events, and tests run exactly as today.
 - `[UNRESOLVED — owned by Tagging Engine Engineer]` The runtime/device identifier string
   format stored on the run record (e.g. `"cpu"/"mps"/"cuda:0"` plus driver/model info).
   The app stores whatever string the engine reports verbatim and never invents one.
+- `[UNRESOLVED — owned by Tagging Engine Engineer]` The availability-probe shape behind the
+  evaluator's `model_available() → (bool, reason)` wording, and how the app learns a
+  provider-unavailable reason (absent vs. verification mismatch) for the one-line summary.
+- `[UNRESOLVED — owned by Tagging Engine Engineer]` Provider-id granularity within the
+  fallback chain — whether `audio.model`, `audio.model.musicnn`, and `audio.dsp-rules` are
+  distinct `source` values, and how the engine reports which step actually ran.
 
 ---
 
@@ -310,7 +342,10 @@ migration runner (`db/migrations.py`):
    **Fingerprint** = `sha256(file_size_bytes ‖ mtime_ns ‖ sha256(analysis_config_json))`.
    Any change to the file (size/mtime) or to the analysis configuration (model, version,
    weights, extractor, device) is a cache miss → re-analyse. Two different configurations
-   can never share a row.
+   can never share a row. The `analysis_config_json` must record the **actual** provider
+   step used (not merely the requested chain), so an `audio.dsp-rules` fallback result is
+   never reused under an `audio.model` identity and vice versa — provider identity feeds
+   the cache key.
 
    The cache stores **results only, never audio bytes**; it is disposable — deleting it only
    costs re-analysis, never correctness, and never touches a source file.
@@ -370,12 +405,14 @@ undone` — `store.py::BATCH_STATES`).
 | `kind` | `scan` / `analyze` / `apply` / `undo` |
 | `status` | `running` / `completed` / `failed` / `cancelled` |
 | `progress_done`, `progress_total` | per-track counters |
-| `analysis_config_json` | for `analyze` runs, the §6 config |
+| `analysis_config_json` | for `analyze` runs: the §6 config **plus the actual providers/models used** (which fallback step produced the audio suggestions) |
 | `started_at`, `updated_at`, `finished_at` | timestamps |
 
 The UI polls `runs` (no polling library needed — the existing webapp already serves local
-state). Progress is also emitted as best-effort events (§8), so a broken event log can never
-block a run (`CONTRACTS.md` §4.5).
+state). The **one-line run summary** (§3.2) is persisted on the run record (e.g. a `summary`
+text column), so the surfaced fallback reason is retained rather than printed and lost.
+Progress is also emitted as best-effort events (§8), so a broken event log can never block a
+run (`CONTRACTS.md` §4.5).
 
 **Cancellation.** A cooperative cancel token (`threading.Event`) is checked **between tracks**
 in the scan/analyze loop. On cancel: the run row is marked `cancelled`, partial results are
@@ -576,6 +613,8 @@ unit starts.
 | 8 | `taxonomy_repin` event necessity and envelope | Evaluation & Review Agent |
 | 9 | Cache fingerprint default (size+mtime vs content hash) | Integration decision (proposed default: size+mtime + opt-in `--verify-cache`) |
 | 10 | Model `manifest.json` exact schema | Integration decision (minimal shape proposed in §3.2) |
+| 11 | Availability-probe shape / how the app learns a provider-unavailable reason (`model_available()→(bool,reason)`) | Tagging Engine Engineer |
+| 12 | Provider-id granularity within the fallback chain (`audio.model` vs `audio.model.musicnn` vs `audio.dsp-rules` as `source` values) | Tagging Engine Engineer |
 
 ---
 

@@ -80,11 +80,15 @@ them.
   `scan()`), `app/__main__.py` (CLI `--feature-extractor`, `--audio`, `--models-root`),
   a new `app/models.py` (manifest read + SHA-256 verify, no network).
 - **Tests:** extractor runs once per track and before every provider; `features=None` when
-  no extractor configured (Phase 1 unchanged); audio mode with missing weights fails fast
-  with an actionable error and does **not** silently downgrade; manifest mismatch is a hard
-  error; weights dir is content-addressed and never overwritten.
+  no extractor configured (Phase 1 unchanged); audio mode with **missing or unverified
+  weights completes on the `audio.dsp-rules` fallback** (no fail-fast) and emits the one-line
+  summary naming the unavailable `model@version@sha256`, the reason (absent vs. mismatch),
+  the manual-placement path, and the provider actually used; per-suggestion `source` carries
+  the producing provider (e.g. `audio.dsp-rules`); unverified weights are **never loaded**;
+  weights dir is content-addressed and never overwritten.
 - **Definition of done:** `audio_enabled=False` path is byte-for-byte Phase 1; opt-in audio
-  path passes the above tests with a fake extractor/provider.
+  path completes down the fallback chain with surfaced summary + provenance, and never loads
+  unverified weights.
 
 ### U4 — Single discrepancy review item
 
@@ -170,14 +174,21 @@ them.
 2. **Opt-in audio e2e:** convert a two-file sample, scan with `--audio` and placed weights,
    confirm suggestions carry `audio.model`/`audio.dsp-rules` provenance, confidence ≤ 0.70,
    and the run record pins model/version/sha/device.
-3. **Missing weights:** `--audio` without weights fails fast and names the placement path;
-   `--no-audio` (default) still works.
+3. **Missing weights (fallback):** `--audio` without weights completes on `audio.dsp-rules`,
+   surfaced by the one-line summary (unavailable model + reason + placement path + provider
+   used) and per-suggestion provenance; absent and corrupt/partial weights behave identically
+   (provider unavailable → fallback); unverified weights are never loaded; `--no-audio`
+   (default) still works.
 4. **Re-pin e2e:** upgrade `1.0.0` → `1.1.0`, confirm historical rows keep `1.0.0`, new rows
    use `1.1.0`, and `taxonomy_repin` is emitted.
 5. **Discrepancy e2e:** a track whose embedded genre materially disagrees with the audio
    claim yields exactly one review item; an alias-only disagreement yields none.
 6. **Safety e2e:** a write aimed at `protected_roots` is still refused; backup/undo remain
    byte-exact with audio analysis enabled.
+7. **MUSI-30 matrix alignment:** no-audio mode (`audio_enabled=False`) leaves no audio config
+   on the run record; audio runs persist the actual providers/models used and the analysis
+   config; the analysis-cache key includes the **actual** provider identity, so a fallback
+   run never reuses a full-model cache entry and vice versa.
 
 ## Assumptions, limits, unresolved dependencies
 
