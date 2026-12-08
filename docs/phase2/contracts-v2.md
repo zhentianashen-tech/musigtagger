@@ -40,7 +40,7 @@ them; it only specifies how the application layer carries them out.
 
 | # | Decision | Source (binding) |
 |---|---|---|
-| D1 | Audio engine selection: **LAION CLAP zero-shot** is the primary audio provider (`audio.model`); **musicnn / deterministic DSP rules** are the fallback path (`audio.dsp-rules`). The earlier DSP-only plan is superseded. | MUSI-18 operator decision threads (`01a1ecd0-7ccd-7019-840a-2feb67c911c8`, `01a1ecc8-c3a0-72f9-96c6-8c2e10ba5f1e`) |
+| D1 | Audio engine selection: **LAION CLAP zero-shot** is the primary audio provider (`audio.model`); **musicnn** (`audio.model.musicnn`) and **deterministic DSP rules** (`audio.dsp-rules`) are the fallback path — three distinct `source` values (MUSI-29 ruling). The earlier DSP-only plan is superseded. | MUSI-18 operator decision threads (`01a1ecd0-7ccd-7019-840a-2feb67c911c8`, `01a1ecc8-c3a0-72f9-96c6-8c2e10ba5f1e`); MUSI-29 |
 | D2 | Model weights are **fetched-not-bundled**, **SHA-256-pinned**, and cached under `~/Library/Application Support/musigtagger/models/<model>@<sha256>/`. | MUSI-18 / MUSI-21 |
 | D3 | Audio confidence is **squashed, capped at 0.70** until post-deployment calibration raises it. | MUSI-18 |
 | D4 | **No free-form reference/enrichment panel**; no ambient free-text UI descriptions. Taxonomy-constrained tag suggestions are the only suggestion lane. | MUSI-18 operator ruling |
@@ -48,7 +48,7 @@ them; it only specifies how the application layer carries them out.
 | D6 | Evaluation gates (binding thresholds): audio-proxy agreement **≥ 75%**, combined **≥ 85%**, post-deployment **human-outcome calibration**, and **repeatability** within a pinned model/runtime/device configuration. | MUSI-30 |
 | D7 | Taxonomy **1.0.0 remains fully operational**; **1.1.0 is a per-library opt-in re-pin** that must preserve historical suggestions/events. | MUSI-27 / this issue |
 | D8 | This stage proposes **model download / manual placement only**; **no automatic acquisition** of weights. | this issue |
-| D9 | **Missing or unverified weights → fallback down the approved chain** (CLAP primary → musicnn fallback → deterministic DSP floor, landing on `audio.dsp-rules`), **surfaced, never silent** — day-one shipped behaviour. | MUSI-21 rev-2 Q4; MUSI-30 acceptance matrix; MUSI-27 parent |
+| D9 | **Missing or unverified weights → fallback down the approved chain** (CLAP primary → musicnn fallback → deterministic DSP floor), landing on the **first step whose weights are present and verify** and surfaced under that step's exact `source` value — **surfaced, never silent** — day-one shipped behaviour. | MUSI-21 rev-2 Q4; MUSI-30 acceptance matrix; MUSI-27 parent; MUSI-29 leader ruling |
 
 Thresholds in D6 are **evaluator-owned** and are listed here only so the app knows they will
 be measured; the app does not implement or police them (it must not hard-code them into
@@ -175,9 +175,12 @@ When a run requests audio analysis but the CLAP weights are **absent or fail ver
 the run **does not fail fast** — it proceeds down the approved fallback chain (binding
 D1/D9):
 
-- **Chain:** LAION CLAP zero-shot (`audio.model`) → musicnn fallback → deterministic DSP
-  floor (no weights). The run lands on the first available step; when the CLAP weights are
-  unavailable the producing provider is surfaced as `audio.dsp-rules`, which is **day-one
+- **Chain (three distinct `source` values, MUSI-29 ruling):** LAION CLAP zero-shot
+  (`audio.model`) → musicnn fallback (`audio.model.musicnn`) → deterministic DSP floor
+  (`audio.dsp-rules`, no weights). The run lands on the **first step whose weights are
+  present and verify**; the producing provider is surfaced under that step's exact `source`
+  value — `audio.model.musicnn` when CLAP is absent/corrupt but musicnn weights are present,
+  and `audio.dsp-rules` only when **no** weights are available at all. This is **day-one
   shipped behaviour** (MUSI-21 rev-2 Q4; MUSI-30 matrix).
 - **Outcomes available to the operator:**
   1. **Place the weights** — full chain (CLAP primary → musicnn → DSP floor).
@@ -190,9 +193,9 @@ D1/D9):
   - a **one-line run summary** names the unavailable `model@version@sha256`, the reason
     (absent vs. verification mismatch), the manual-placement path, and the provider actually
     used (the MUSI-30 matrix check);
-  - **per-suggestion provenance** carries the producing provider — `source=audio.dsp-rules`
-    when the fallback produced the suggestion (the `source` field already exists on
-    `TagSuggestion`);
+  - **per-suggestion provenance** carries the exact producing step's `source` value
+    (`audio.model` / `audio.model.musicnn` / `audio.dsp-rules`) — the `source` field already
+    exists on `TagSuggestion`;
   - the **run record** persists the actual providers/models and analysis configuration used,
     so repeatability (pinned configuration) and per-provider agreement reflect real
     behaviour;
@@ -226,16 +229,18 @@ Phase 1 is metadata-only by construction; the default provider wiring is
   `1.0.0`-pinned library is a **hard, explained error**, never a silent no-op; a `1.0.0`-
   pinned library structurally never sees an audio provider (MUSI-30 matrix).
 - **When enabled:** the default wiring adds the engine audio feature extractor + the engine
-  audio suggestion provider(s) (`audio.model` primary, `audio.dsp-rules` fallback — binding
-  D1) in addition to the metadata provider. The metadata provider remains so Phase 1
-  suggestions are never lost.
+  audio suggestion provider(s) — `audio.model` (CLAP primary) → `audio.model.musicnn`
+  (fallback) → `audio.dsp-rules` (deterministic DSP floor, binding D1/D9) — in addition to
+  the metadata provider. The metadata provider remains so Phase 1 suggestions are never
+  lost.
 - **Run record:** an audio run persists the **analysis configuration** that produced its
   results — model id, model version, weights SHA-256, and the runtime/device identifier —
   so repeatability (D6) can be verified. This lives in the proposed v4 `runs` table (§6).
 - **Weights prerequisite:** enabling audio when weights are absent or fail verification
-  follows §3.2 — the run completes on the first available fallback step (`audio.dsp-rules`
-  floor), surfaced by the one-line summary + per-suggestion provenance + run record. There is
-  no fail-fast and no silent downgrade; unverified weights are never loaded.
+  follows §3.2 — the run completes on the first step whose weights are present and verify
+  (`audio.model.musicnn` when only CLAP is unavailable; `audio.dsp-rules` when no weights
+  exist), surfaced by the one-line summary + per-suggestion provenance + run record. There
+  is no fail-fast and no silent downgrade; unverified weights are never loaded.
 
 **Backward compatibility:** `audio_enabled=False` (the default) changes nothing; existing
 libraries, events, and tests run exactly as today.
@@ -248,9 +253,6 @@ libraries, events, and tests run exactly as today.
 - `[UNRESOLVED — owned by Tagging Engine Engineer]` The availability-probe shape behind the
   evaluator's `model_available() → (bool, reason)` wording, and how the app learns a
   provider-unavailable reason (absent vs. verification mismatch) for the one-line summary.
-- `[UNRESOLVED — owned by Tagging Engine Engineer]` Provider-id granularity within the
-  fallback chain — whether `audio.model`, `audio.model.musicnn`, and `audio.dsp-rules` are
-  distinct `source` values, and how the engine reports which step actually ran.
 
 ---
 
@@ -349,9 +351,9 @@ migration runner (`db/migrations.py`):
    Any change to the file (size/mtime) or to the analysis configuration (model, version,
    weights, extractor, device) is a cache miss → re-analyse. Two different configurations
    can never share a row. The `analysis_config_json` must record the **actual** provider
-   step used (not merely the requested chain), so an `audio.dsp-rules` fallback result is
-   never reused under an `audio.model` identity and vice versa — provider identity feeds
-   the cache key.
+   step used (not merely the requested chain), so an `audio.model.musicnn` or
+   `audio.dsp-rules` fallback result is never reused under an `audio.model` identity and
+   vice versa — provider identity feeds the cache key.
 
    The cache stores **results only, never audio bytes**; it is disposable — deleting it only
    costs re-analysis, never correctness, and never touches a source file.
@@ -455,9 +457,9 @@ row per suggestion with facet, label, confidence, source, evidence, and status
 ### 8.2 Proposed state (display contract only — no suggestion logic)
 
 - **Provenance line.** For audio-derived suggestions the review card shows, per suggestion:
-  the `source` (e.g. `audio.model` / `audio.dsp-rules`), the model id + version + weights
-  SHA-256 (read from the §6 run record, never guessed), and the provider's `confidence` and
-  `evidence` verbatim.
+  the exact producing step's `source` (`audio.model` / `audio.model.musicnn` /
+  `audio.dsp-rules`), the model id + version + weights SHA-256 (read from the §6 run record,
+  never guessed), and the provider's `confidence` and `evidence` verbatim.
 - **Evidence stays specific and honest.** Evidence for audio suggestions must be a short,
   self-contained justification (e.g. `"CLAP audio match (laion-clap-audio-v1@<sha256>): top
   genre.hip-hop score 0.62"`), never a free-form paragraph. The app displays `evidence`
@@ -605,8 +607,9 @@ block a run.
 
 These are deliberately **not guessed** in this proposal. Each must be settled through the
 parent issue (MUSI-27) by the owning specialist before the corresponding implementation
-unit starts. Row 6 is now **settled** (MUSI-28) and is retained only so the field numbers
-referenced by the implementation plan stay stable.
+unit starts. Rows 6 and 12 are now **settled** (MUSI-28 and the MUSI-29 leader ruling
+respectively) and are retained only so the field numbers referenced by the implementation
+plan stay stable.
 
 | # | Field | Owner |
 |---|---|---|
@@ -621,7 +624,7 @@ referenced by the implementation plan stay stable.
 | 9 | Cache fingerprint default (size+mtime vs content hash) | Integration decision (proposed default: size+mtime + opt-in `--verify-cache`) |
 | 10 | Model `manifest.json` exact schema | Integration decision (minimal shape proposed in §3.2) |
 | 11 | Availability-probe shape / how the app learns a provider-unavailable reason (`model_available()→(bool,reason)`) | Tagging Engine Engineer |
-| 12 | Provider-id granularity within the fallback chain (`audio.model` vs `audio.model.musicnn` vs `audio.dsp-rules` as `source` values) | Tagging Engine Engineer |
+| 12 | ~~Provider-id granularity~~ **settled**: three distinct `source` values — `audio.model` (CLAP primary) → `audio.model.musicnn` (musicnn fallback) → `audio.dsp-rules` (deterministic DSP floor); the run lands on the first step whose weights are present and verify | Tagging Engine Engineer (leader ruling, MUSI-29) |
 
 ---
 

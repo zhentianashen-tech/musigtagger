@@ -68,11 +68,12 @@ them.
 
 - **Owner:** Tagging Engine Engineer.
 - **Deliverable:** the audio `FeatureExtractor` (read-only, returns `AudioFeatures`) and the
-  `audio.model` (LAION CLAP zero-shot) / `audio.dsp-rules` (musicnn/DSP fallback) providers,
-  conforming to the existing `SuggestionProvider` protocol; the structured discrepancy
-  payload (field #4) if the engine owns material-disagreement computation; the runtime/device
-  identifier string (field #3); the `AudioFeatures.extra` key convention (field #1); any
-  mid-file cancellation hook (field #5).
+  three providers — `audio.model` (LAION CLAP zero-shot), `audio.model.musicnn` (musicnn
+  fallback), `audio.dsp-rules` (deterministic DSP floor) — conforming to the existing
+  `SuggestionProvider` protocol; the structured discrepancy payload (field #4) if the engine
+  owns material-disagreement computation; the runtime/device identifier string (field #3);
+  the `AudioFeatures.extra` key convention (field #1); any mid-file cancellation hook
+  (field #5).
 - **App check (no code until U0):** the extractor/provider must be pure-at-suggest (all I/O
   in `extract`, not `suggest`); confidence squash capped at 0.70 (D3) applied engine-side.
 - **Definition of done:** engine conformance tests pass against `contracts/` unchanged.
@@ -87,12 +88,12 @@ them.
 - **Tests:** extractor runs once per track and before every provider; `features=None` when
   no extractor configured (Phase 1 unchanged); audio mode requires a `≥ 1.1.0` taxonomy pin
   and `--audio` on a `1.0.0`-pinned library is a hard, explained error with no audio provider
-  run; audio mode with **missing or unverified weights completes on the `audio.dsp-rules`
-  fallback** (no fail-fast) and emits the one-line summary naming the unavailable
+  run; audio mode with **missing or unverified weights completes on the first step whose
+  weights verify** (no fail-fast) and emits the one-line summary naming the unavailable
   `model@version@sha256`, the reason (absent vs. mismatch), the manual-placement path, and
-  the provider actually used; per-suggestion `source` carries the producing provider (e.g.
-  `audio.dsp-rules`); unverified weights are **never loaded**; weights dir is
-  content-addressed and never overwritten.
+  the step actually used; per-suggestion `source` carries the exact producing step
+  (`audio.model` / `audio.model.musicnn` / `audio.dsp-rules`); unverified weights are
+  **never loaded**; weights dir is content-addressed and never overwritten.
 - **Definition of done:** `audio_enabled=False` path is byte-for-byte Phase 1; opt-in audio
   path completes down the fallback chain with surfaced summary + provenance, and never loads
   unverified weights.
@@ -180,14 +181,16 @@ them.
    PyYAML skip) passes with `audio_enabled=False`; a `1.0.0` library open, scan, review,
    apply, backup, undo all unchanged.
 2. **Opt-in audio e2e (≥ 1.1.0 pin):** on a `1.1.0`-pinned library, convert a two-file
-   sample, scan with `--audio` and placed weights, confirm suggestions carry
-   `audio.model`/`audio.dsp-rules` provenance, confidence ≤ 0.70, and the run record pins
-   model/version/sha/device.
-3. **Missing weights (fallback):** `--audio` without weights completes on `audio.dsp-rules`,
-   surfaced by the one-line summary (unavailable model + reason + placement path + provider
-   used) and per-suggestion provenance; absent and corrupt/partial weights behave identically
-   (provider unavailable → fallback); unverified weights are never loaded; `--no-audio`
-   (default) still works.
+   sample, scan with `--audio` and placed weights, confirm suggestions carry the exact
+   producing step's `source` (`audio.model` / `audio.model.musicnn` / `audio.dsp-rules`),
+   confidence ≤ 0.70, and the run record pins model/version/sha/device.
+3. **Missing weights (fallback):** `--audio` without any weights completes on
+   `audio.dsp-rules`; CLAP-absent with musicnn weights present completes on
+   `audio.model.musicnn` — each surfaced by the one-line summary (unavailable step + reason +
+   placement path + step actually used) and per-suggestion provenance carrying the exact
+   `source` value; absent and corrupt/partial weights behave identically (provider
+   unavailable → fallback); unverified weights are never loaded; `--no-audio` (default) still
+   works.
 4. **Re-pin e2e:** upgrade `1.0.0` → `1.1.0`, confirm historical rows keep `1.0.0`, new rows
    use `1.1.0`, and `taxonomy_repin` is emitted.
 5. **Discrepancy e2e:** a track whose embedded genre materially disagrees with the audio
