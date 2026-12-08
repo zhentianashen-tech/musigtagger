@@ -12,6 +12,14 @@ existing-metadata discrepancy cutoff — stored pre-existing
 from MIT to **ISC**. τ and the embedding model/scope remain **unresolved and
 operator-owned**. See §2(a), §5, §5.1, §8.
 
+**Revision (MUSI-44 addendum, leader reconciliation, 2026-12-08):** §2(d) now
+records the **verified** license identity — the LAION CLAP music checkpoint is
+**cc0-1.0**, the native `transformers` general-audio checkpoints are **apache-2.0** —
+while the checkpoint/backend choice stays an open operator decision; §5 gains a
+traceable **U3/F4** staging/safety row (app-owned local MP3/FLAC/Ogg → bounded
+temporary WAV PCM via verified local ffmpeg, before read-only WAV-only `extract`
+and pure `suggest`). See §2(a), §2(d), §5.
+
 Sources reconciled: MUSI-20 rev-2 / addendum / consolidation thread
 (`01a1ecbb-29e2-7117-b371-c80efd7c16eb`), MUSI-18 operator decisions
 (`01a1ecb5`, `01a1ecbb-8461`, `01a1ecc1`, `01a1ecc8`, `01a1ecd0`), MUSI-21 rev-2 +
@@ -80,8 +88,11 @@ leader rulings (`01a1ecc0-cef7-7056-a691-edce8cf75aea`), MUSI-19 leader approval
   **Primary = LAION CLAP music checkpoint (zero-shot); fallback = musicnn (ISC);
   DSP/rule floor** always available (MUSI-18 `01a1ecd0`, MUSI-21 ruling `01a1eccf`).
   musicnn license corrected from MIT to **ISC** per verified `musicnn-0.1.0` wheel
-  metadata (MUSI-38/MUSI-42); the LAION CLAP music-checkpoint backend and its
-  license remain a separate unresolved operator decision.
+  metadata (MUSI-38/MUSI-42); the LAION CLAP music-checkpoint license is verified
+  **cc0-1.0** (the native `transformers` general-audio checkpoints are
+  **apache-2.0**, a *different* training target), and the checkpoint/backend
+  choice remains a separate unresolved operator decision — the matrix does not
+  substitute a native checkpoint.
 - **Runtime budget approved as provisional** — ≤ 10 s/track CPU, ≤ 3 s/track MPS;
   binding only after the implementation spike measures real numbers.
 - **Taxonomy 1.1.0:** additive `phase2_available` facet markers
@@ -135,9 +146,13 @@ leader rulings (`01a1ecc0-cef7-7056-a691-edce8cf75aea`), MUSI-19 leader approval
   (unit suite + checked-in report only).
 - No measured CLAP/musicnn latency on the Mac yet → runtime numbers are provisional
   until MUSI-29's spike.
-- Model-card license verification (LAION CLAP Apache-2.0 vs CC-BY-NC) is a
-  **mandatory implementation-issue gate**; the two rev-2 documents disagreed and
-  neither was authoritative.
+- License labels verified (MUSI-38 F8 / PR #9): the LAION CLAP **music**
+  checkpoint is **cc0-1.0** (in the `laion_clap` package); the native
+  `transformers` CLAP checkpoints are **apache-2.0** and are a *different*
+  general-audio training target. The CLAP checkpoint/license choice therefore
+  stays **open** — an operator decision — and the matrix keeps `audio.model` as
+  the LAION CLAP music checkpoint; it does **not** substitute a native
+  `transformers` checkpoint.
 - Reference-panel per-pair agreement (κ) and reference-validation score: not
   measurable until the panel runs.
 
@@ -177,6 +192,7 @@ weakens a Phase 1 gate.
 |---|---|
 | **No-audio mode** | Default scan stays metadata-only and byte-identical to Phase 1 with all new flags at defaults; `--no-audio` / `audio_enabled=False` yields zero `audio.*` rows/events; `--analyze` against a 1.0.0-pinned library is a hard, explained error (not a silent no-op) |
 | **Missing weights** | Factory probe `model_available()→(bool, reason)` reports unavailable; scan continues on DSP fallback with a one-line summary; corrupt/hash-mismatch/partial weights are never loaded; **no network at `suggest()` time** |
+| **Audio staging / source decode safety (U3/F4)** | App-owned ingest decodes source MP3/FLAC/Ogg into a **bounded temporary WAV PCM** staging file via **verified local ffmpeg** (detected and version-checked; an absent/unverifiable decoder is an **actionable error**, never an automatic download or universal assumption), **before** the read-only WAV-only engine `extract` and before any pure `suggest` call; staging writes **only outside the source tree and `protected_roots`**, is **cancellable**, is removed on **success/error/cancel** (no staged file left behind), and **never mutates the source**; the engine extractor stays read-only/WAV-PCM-only and the app remains the sole audio writer |
 | **Cache identity / invalidation** | Cache key `(path, size, mtime, extractor_id, extractor_version, model_id, model_revision, device_class)`; any field change (incl. CPU↔MPS) forces recompute; unchanged track is an O(1) hit |
 | **Cancellation / resume** | Cooperative per-track cancel; a track's cache row + suggestions commit **together** after the track completes (no half-analyzed track); re-run resumes from the first uncached track; analysis writes no audio files and creates no write batch |
 | **One discrepancy item** | At most one flag per **(track, facet)**; alias-table / same-canonical-id / ancestor–descendant / embedding-similarity ≥ τ count as paraphrase (NOT a flag); a flag requires **high-confidence existing evidence** = stored pre-existing `suggestions.confidence ≥ 0.70` (inclusive), distinct from the separate 0.70 cap on **new audio-suggestion** confidence (engine-design D3 squash/cap); multiple contradictory sources on one facet collapse to **one** item; resolution routes through normal review/apply, never a direct write |
