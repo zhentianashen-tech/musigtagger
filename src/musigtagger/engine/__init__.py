@@ -1,5 +1,6 @@
-"""Phase 1 scanning, metadata suggestions, and batch orchestration."""
+"""Scanning, metadata/audio suggestions, and batch orchestration."""
 
+from .audio import AudioFeatureExtractor, DspSuggestionProvider
 from .events import JsonlEventLogger
 from .metadata import MetadataSuggestionProvider, PINNED_TAXONOMY_VERSION
 from .network import (
@@ -14,8 +15,10 @@ from .runner import BatchSuggestionResult, SuggestionRunner, TrackSuggestions
 from .scanner import LibraryScanner, ScanBatchResult, ScanFailure
 
 __all__ = [
+    "AudioFeatureExtractor",
     "BatchSuggestionResult",
     "CachedLookup",
+    "DspSuggestionProvider",
     "JsonlEventLogger",
     "LibraryScanner",
     "MetadataSuggestionProvider",
