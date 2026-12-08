@@ -221,6 +221,10 @@ Phase 1 is metadata-only by construction; the default provider wiring is
 
 - **Config flag:** `audio_enabled: bool = False` (`--audio` on the CLI). Default `False`, so
   the default run is exactly Phase 1.
+- **Taxonomy-pin gate:** audio mode requires a library pinned to taxonomy **≥ `1.1.0`** (the
+  version that carries the `phase2_available` markers — see §5.2). `--audio` against a
+  `1.0.0`-pinned library is a **hard, explained error**, never a silent no-op; a `1.0.0`-
+  pinned library structurally never sees an audio provider (MUSI-30 matrix).
 - **When enabled:** the default wiring adds the engine audio feature extractor + the engine
   audio suggestion provider(s) (`audio.model` primary, `audio.dsp-rules` fallback — binding
   D1) in addition to the metadata provider. The metadata provider remains so Phase 1
@@ -298,14 +302,16 @@ explicit operator action.
 to mix versions (`TaxonomyPinError`) unless the explicit re-pin command is used. No existing
 table changes; `taxonomy_pins` is additive.
 
+**`1.1.0` content is settled (not unresolved).** The published
+`taxonomy/taxonomy-1.1.0.json` (MUSI-28, on `main`) is the accepted Phase 2 taxonomy:
+per-facet `phase2_available` markers only (`genre`, `mood`, `activity` = true; `era`,
+`origin`, `personal` = false), `schema_version` 1, the unchanged 160-tag vocabulary, and
+**no `texture` facet**. The app consumes this document as-accepted and does not re-guess its
+content; the `phase2_available` marker is the per-facet opt-in the app reads for
+audio-derived suggestions, and it is the pin target that gates audio mode (§4.2).
+
 **Unresolved interface fields:**
 
-- `[UNRESOLVED — owned by Tag Taxonomy Designer]` The exact content of the `1.1.0` document
-  — in particular whether it adds a `phase2_available` boolean per facet (the app's assumed
-  opt-in marker for audio-derived suggestions) and whether it adds a `texture` facet. The
-  `taxonomy-1.0.0.json` facet objects currently carry only `phase1_available`
-  (`taxonomy/FORMAT.md`). The application **must not invent** this marker; it consumes
-  whatever the designer freezes in `1.1.0`. Until `1.1.0` exists, the app pins `1.0.0` only.
 - `[UNRESOLVED — owned by Evaluation & Review Agent]` Whether the evaluator requires the
   `taxonomy_repin` event, and the exact envelope fields it wants. The app proposes a minimal
   additive envelope (§7); the evaluator owns any additional required fields.
@@ -599,7 +605,8 @@ block a run.
 
 These are deliberately **not guessed** in this proposal. Each must be settled through the
 parent issue (MUSI-27) by the owning specialist before the corresponding implementation
-unit starts.
+unit starts. Row 6 is now **settled** (MUSI-28) and is retained only so the field numbers
+referenced by the implementation plan stay stable.
 
 | # | Field | Owner |
 |---|---|---|
@@ -608,7 +615,7 @@ unit starts.
 | 3 | Runtime/device identifier string on run records | Tagging Engine Engineer |
 | 4 | Structured discrepancy **proposed payload** (who computes material disagreement) | Tagging Engine Engineer (coordinated via parent) |
 | 5 | Cancellation granularity inside extraction/inference | Tagging Engine Engineer |
-| 6 | Taxonomy `1.1.0` content: `phase2_available` marker shape, `texture` facet | Tag Taxonomy Designer |
+| 6 | ~~Taxonomy `1.1.0` content~~ **settled**: per-facet `phase2_available` markers only (`genre`/`mood`/`activity` true; `era`/`origin`/`personal` false), `schema_version` 1, unchanged 160-tag vocabulary, **no `texture` facet** — see `taxonomy/taxonomy-1.1.0.json` | Tag Taxonomy Designer (accepted, MUSI-28) |
 | 7 | Discrepancy/audio **observations** + event fields the evaluator requires | Evaluation & Review Agent |
 | 8 | `taxonomy_repin` event necessity and envelope | Evaluation & Review Agent |
 | 9 | Cache fingerprint default (size+mtime vs content hash) | Integration decision (proposed default: size+mtime + opt-in `--verify-cache`) |

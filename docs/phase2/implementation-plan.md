@@ -21,11 +21,11 @@ tests, and names the unresolved inputs (from `contracts-v2.md` §13) each unit b
 | Unit | Depends on | Unresolved inputs consumed | Scope | Type |
 |---|---|---|---|---|
 | U0 | — | — | Approve `contracts-v2.md` + this plan (Lead Architect + specialists) | review |
-| U1 | U0 | #6 (designer) | Freeze taxonomy `1.1.0` (designer-owned; app only consumes) | designer |
+| U1 | U0 | — (settled, MUSI-28) | Freeze taxonomy `1.1.0` (published on `main`; app only consumes) | designer |
 | U2 | U0 | #1, #2, #3, #5 (engine) | Engine audio extractor + providers + discrepancy payload | engine |
 | U3 | U1, U2 | #9, #10 (integration) | App: extractor port wiring + opt-in audio mode + models root/manifest | app |
 | U4 | U3 | #4 (engine, via parent) | App: single discrepancy review item | app |
-| U5 | U3 | #6 (designer) | App: per-library taxonomy `1.1.0` re-pin (audited) | app |
+| U5 | U3 | — (settled #6) | App: per-library taxonomy `1.1.0` re-pin (audited) | app |
 | U6 | U3 | #9 | DB: propose migration v4 (`analysis_cache`, `runs`, `taxonomy_pins`) | app/db |
 | U7 | U3, U6 | #3 (engine) | App: progress / cancellation / resumption | app |
 | U8 | U3, U6 | #7 (evaluator) | App: provenance/evidence/confidence display + no-enrichment-panel guard | app |
@@ -38,26 +38,31 @@ them.
 
 ## Unit detail
 
-### U0 — Approve contracts + plan
+### U0 — Approve contracts + plan (consolidation)
 
 - **Owner:** Application & Integration Engineer (this PR), reviewed by Lead Architect,
   Designer, Engine Engineer, Evaluator.
 - **Deliverable:** approval of `docs/phase2/contracts-v2.md` and this plan; resolution of
-  the §13 unresolved fields by their owners in MUSI-27.
-- **Definition of done:** every §13 field has a recorded owner decision; no code started.
+  the §13 unresolved fields by their owners in MUSI-27; consolidation of the settled
+  `1.1.0` taxonomy content (MUSI-28, `taxonomy/taxonomy-1.1.0.json`) and the audio-mode
+  taxonomy-pin gate (F2, §4.2) so no later unit consumes a stale or underspecified field.
+- **Definition of done:** every §13 field has a recorded owner decision (row 6 settled,
+  retained for numbering); the settled `1.1.0` content and the pin gate are reflected in
+  `contracts-v2.md`; no code started.
 
-### U1 — Freeze taxonomy `1.1.0` (designer-owned)
+### U1 — Freeze taxonomy `1.1.0` (settled by MUSI-28)
 
 - **Owner:** Tag Taxonomy Designer. The app consumes, does not author.
-- **Deliverable:** `taxonomy/taxonomy-1.1.0.json` + `taxonomy/CHANGELOG.md` entry, following
-  `taxonomy/FORMAT.md` (MINOR bump: additive facet/marker, no rename/remove of existing
-  ids). Assumed content: a per-facet opt-in marker for audio-derived suggestions (the app
-  refers to it as `phase2_available`, but the exact name is the designer's call — field #6).
-- **App check (no code until U0):** load `1.1.0` through the existing
-  `TaxonomyLoader.load(directory, version="1.1.0")`; confirm all `1.0.0` tag ids still
-  resolve (the MINOR re-pin safety property).
-- **Definition of done:** `1.1.0` loads; `1.0.0` and `1.1.0` both load side-by-side with the
-  existing loader; CHANGELOG records the bump decision.
+- **Deliverable (done, on `main`):** `taxonomy/taxonomy-1.1.0.json` + `taxonomy/CHANGELOG.md`
+  entry — per-facet `phase2_available` markers only (`genre`, `mood`, `activity` true;
+  `era`, `origin`, `personal` false), `schema_version` 1, the unchanged 160-tag vocabulary,
+  **no `texture` facet**.
+- **App check:** load `1.1.0` through the existing `TaxonomyLoader.load(directory,
+  version="1.1.0")`; confirm all `1.0.0` tag ids still resolve (the MINOR re-pin safety
+  property) and the `phase2_available` markers match the accepted set.
+- **Definition of done:** `1.1.0` and `1.0.0` both load side-by-side with the existing
+  loader; the accepted `phase2_available` markers are read as the per-facet opt-in for
+  audio-derived suggestions.
 
 ### U2 — Engine audio extractor + providers + discrepancy payload (engine-owned)
 
@@ -80,12 +85,14 @@ them.
   `scan()`), `app/__main__.py` (CLI `--feature-extractor`, `--audio`, `--models-root`),
   a new `app/models.py` (manifest read + SHA-256 verify, no network).
 - **Tests:** extractor runs once per track and before every provider; `features=None` when
-  no extractor configured (Phase 1 unchanged); audio mode with **missing or unverified
-  weights completes on the `audio.dsp-rules` fallback** (no fail-fast) and emits the one-line
-  summary naming the unavailable `model@version@sha256`, the reason (absent vs. mismatch),
-  the manual-placement path, and the provider actually used; per-suggestion `source` carries
-  the producing provider (e.g. `audio.dsp-rules`); unverified weights are **never loaded**;
-  weights dir is content-addressed and never overwritten.
+  no extractor configured (Phase 1 unchanged); audio mode requires a `≥ 1.1.0` taxonomy pin
+  and `--audio` on a `1.0.0`-pinned library is a hard, explained error with no audio provider
+  run; audio mode with **missing or unverified weights completes on the `audio.dsp-rules`
+  fallback** (no fail-fast) and emits the one-line summary naming the unavailable
+  `model@version@sha256`, the reason (absent vs. mismatch), the manual-placement path, and
+  the provider actually used; per-suggestion `source` carries the producing provider (e.g.
+  `audio.dsp-rules`); unverified weights are **never loaded**; weights dir is
+  content-addressed and never overwritten.
 - **Definition of done:** `audio_enabled=False` path is byte-for-byte Phase 1; opt-in audio
   path completes down the fallback chain with surfaced summary + provenance, and never loads
   unverified weights.
@@ -169,11 +176,13 @@ them.
 
 ## Integration / end-to-end checks (after U3–U8 land)
 
-1. **Phase 1 regression:** full existing suite (176 tests) passes with `audio_enabled=False`;
-   a `1.0.0` library open, scan, review, apply, backup, undo all unchanged.
-2. **Opt-in audio e2e:** convert a two-file sample, scan with `--audio` and placed weights,
-   confirm suggestions carry `audio.model`/`audio.dsp-rules` provenance, confidence ≤ 0.70,
-   and the run record pins model/version/sha/device.
+1. **Phase 1 regression:** full existing suite (246 test methods: 245 passing + 1 optional
+   PyYAML skip) passes with `audio_enabled=False`; a `1.0.0` library open, scan, review,
+   apply, backup, undo all unchanged.
+2. **Opt-in audio e2e (≥ 1.1.0 pin):** on a `1.1.0`-pinned library, convert a two-file
+   sample, scan with `--audio` and placed weights, confirm suggestions carry
+   `audio.model`/`audio.dsp-rules` provenance, confidence ≤ 0.70, and the run record pins
+   model/version/sha/device.
 3. **Missing weights (fallback):** `--audio` without weights completes on `audio.dsp-rules`,
    surfaced by the one-line summary (unavailable model + reason + placement path + provider
    used) and per-suggestion provenance; absent and corrupt/partial weights behave identically
@@ -185,10 +194,12 @@ them.
    claim yields exactly one review item; an alias-only disagreement yields none.
 6. **Safety e2e:** a write aimed at `protected_roots` is still refused; backup/undo remain
    byte-exact with audio analysis enabled.
-7. **MUSI-30 matrix alignment:** no-audio mode (`audio_enabled=False`) leaves no audio config
-   on the run record; audio runs persist the actual providers/models used and the analysis
-   config; the analysis-cache key includes the **actual** provider identity, so a fallback
-   run never reuses a full-model cache entry and vice versa.
+7. **MUSI-30 matrix alignment:** a `1.0.0`-pinned library structurally never sees an audio
+   provider, and `--audio` on a `1.0.0`-pinned library is a hard, explained error (no silent
+   no-op); no-audio mode (`audio_enabled=False`) leaves no audio config on the run record;
+   audio runs persist the actual providers/models used and the analysis config; the
+   analysis-cache key includes the **actual** provider identity, so a fallback run never
+   reuses a full-model cache entry and vice versa.
 
 ## Assumptions, limits, unresolved dependencies
 
