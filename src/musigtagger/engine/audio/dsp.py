@@ -125,20 +125,39 @@ def _fft(values: list[complex]) -> list[complex]:
     return values
 
 
+def _spectral_frame_starts(sample_count: int) -> list[int]:
+    """Deterministic start offsets for the capped spectral-frame budget.
+
+    Returns up to :data:`_MAX_SPECTRAL_FRAMES` start indices spread evenly across
+    the whole ``[0, sample_count - _FFT_SIZE]`` range, so the spectrum reflects
+    the entire buffer (intro, body and outro) instead of only its first ~0.4 s.
+    The first and last valid offsets are always included when more than one
+    frame fits, which keeps the selection bounded and repeatable for any length.
+    """
+    if sample_count < _FFT_SIZE:
+        return [0]
+    max_start = sample_count - _FFT_SIZE
+    if max_start <= 0:
+        return [0]
+    count = min(_MAX_SPECTRAL_FRAMES, max_start // _FFT_HOP + 1)
+    if count <= 1:
+        return [0]
+    return [max_start * i // (count - 1) for i in range(count)]
+
+
 def _average_magnitude_spectrum(samples: Sequence[float]) -> list[float]:
-    """Frame-averaged magnitude spectrum (Hann window, capped frame count)."""
+    """Frame-averaged magnitude spectrum (Hann window, capped frame count).
+
+    The fixed frame budget is spread evenly across the whole buffer (see
+    :func:`_spectral_frame_starts`), so a long track contributes body/outro
+    timbre rather than only its opening frames.
+    """
     n = len(samples)
     bins = _FFT_SIZE // 2 + 1
     totals = [0.0] * bins
     frame_count = 0
 
-    starts: Sequence[int]
-    if n >= _FFT_SIZE:
-        starts = range(0, n - _FFT_SIZE + 1, _FFT_HOP)
-    else:
-        starts = (0,)
-
-    for start in starts:
+    for start in _spectral_frame_starts(n):
         frame = list(samples[start : start + _FFT_SIZE])
         if len(frame) < _FFT_SIZE:
             frame.extend([0.0] * (_FFT_SIZE - len(frame)))
@@ -147,8 +166,6 @@ def _average_magnitude_spectrum(samples: Sequence[float]) -> list[float]:
         for k in range(bins):
             totals[k] += abs(spectrum[k])
         frame_count += 1
-        if frame_count >= _MAX_SPECTRAL_FRAMES:
-            break
 
     if frame_count == 0:
         return [0.0] * bins
@@ -330,9 +347,20 @@ def compute_dsp_features(
 
 
 def to_audio_features(
-    measurement: DspMeasurement, *, runtime_id: str
+    measurement: DspMeasurement,
+    *,
+    runtime_id: str,
+    sampled: bool = False,
+    total_frames: int | None = None,
+    analyzed_frames: int | None = None,
 ) -> AudioFeatures:
-    """Map a :class:`DspMeasurement` onto the reserved contract value object."""
+    """Map a :class:`DspMeasurement` onto the reserved contract value object.
+
+    When the extractor used bounded strided sampling for a long track
+    (``sampled=True``), the sampling is disclosed here under ``dsp.sampling``
+    plus the total/analyzed frame counts, so the run summary never presents a
+    partial read as a full-track analysis.
+    """
     extra: dict[str, float | str] = {
         "dsp.rms": round(measurement.rms, 6),
         "dsp.zero_crossing_rate": round(measurement.zero_crossing_rate, 6),
@@ -340,7 +368,15 @@ def to_audio_features(
         "dsp.spectral_flatness": round(measurement.spectral_flatness, 6),
         "dsp.onset_strength": round(measurement.onset_strength, 6),
         "dsp.runtime_id": runtime_id,
+        "dsp.sampling": "strided-windows" if sampled else "full",
     }
+    if sampled:
+        extra["dsp.total_frames"] = (
+            int(total_frames) if total_frames is not None else 0
+        )
+        extra["dsp.analyzed_frames"] = (
+            int(analyzed_frames) if analyzed_frames is not None else 0
+        )
     return AudioFeatures(
         tempo_bpm=(
             round(measurement.tempo_bpm, 3)

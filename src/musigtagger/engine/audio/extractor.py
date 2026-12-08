@@ -12,6 +12,13 @@ and stays dependency-free, so it remains deterministic on the pinned runtime. A
 future decoder plugs into the same PCM seam without changing the provider
 contract. When a container cannot be decoded, the extractor abstains (returns
 the descriptor unchanged, ``features=None``) rather than guessing.
+
+The decoder is memory-bounded: it never materializes more than
+:data:`MAX_MONO_SAMPLES` decoded mono samples at once. Tracks longer than that
+are covered by a deterministic set of strided windows spread across the whole
+file, and the sampling is disclosed in ``AudioFeatures.extra`` (``dsp.sampling``
+= ``"strided-windows"`` plus the total/analyzed frame counts) so a partial read
+is never presented as full-track evidence.
 """
 
 from __future__ import annotations
@@ -28,6 +35,20 @@ from musigtagger.contracts import TrackDescriptor
 from .dsp import compute_dsp_features, to_audio_features
 
 LOGGER = logging.getLogger(__name__)
+
+#: Hard memory/work bound for the DSP floor: the maximum number of decoded mono
+#: samples materialized at once (~90 s of 44.1 kHz mono audio, or ~8 MB of
+#: 16-bit mono PCM). Longer tracks are covered by :data:`SAMPLE_WINDOW_COUNT`
+#: strided windows instead of a full decode, keeping memory finite regardless
+#: of track length.
+MAX_MONO_SAMPLES = 4_000_000
+
+#: Number of evenly-spread windows used when a track exceeds
+#: :data:`MAX_MONO_SAMPLES`. Each window decodes
+#: ``MAX_MONO_SAMPLES // SAMPLE_WINDOW_COUNT`` mono samples, so the total
+#: materialized size stays within the bound while still covering intro, body
+#: and outro.
+SAMPLE_WINDOW_COUNT = 8
 
 
 class AnalysisCancelled(Exception):
@@ -49,6 +70,8 @@ def runtime_identifier(device: str) -> str:
 class _DecodedPcm:
     samples: list[float]
     sample_rate: int
+    sampled: bool = False
+    total_frames: int = 0
 
 
 class AudioFeatureExtractor:
@@ -88,7 +111,11 @@ class AudioFeatureExtractor:
         self._check_cancel()
 
         features = to_audio_features(
-            measurement, runtime_id=runtime_identifier(self.device)
+            measurement,
+            runtime_id=runtime_identifier(self.device),
+            sampled=pcm.sampled,
+            total_frames=pcm.total_frames if pcm.sampled else None,
+            analyzed_frames=len(pcm.samples) if pcm.sampled else None,
         )
         return replace(descriptor, features=features)
 
@@ -121,14 +148,51 @@ class AudioFeatureExtractor:
             channels = wav_file.getnchannels()
             sample_width = wav_file.getsampwidth()
             frame_count = wav_file.getnframes()
+            comptype = wav_file.getcomptype()
             if sample_rate <= 0 or channels <= 0 or frame_count <= 0:
                 return None
-            raw = wav_file.readframes(frame_count)
+            if comptype != "NONE":
+                # Uncompressed integer PCM only; float / µ-law / A-law / ADPCM
+                # containers are out of scope for this floor and abstain.
+                return None
+            if sample_width not in (1, 2, 3, 4):
+                return None
 
-        samples = _decode_pcm(raw, sample_width, channels)
-        if not samples:
-            return None
-        return _DecodedPcm(samples=samples, sample_rate=sample_rate)
+            if frame_count <= MAX_MONO_SAMPLES:
+                raw = wav_file.readframes(frame_count)
+                samples = _decode_pcm(raw, sample_width, channels)
+                if not samples:
+                    return None
+                return _DecodedPcm(
+                    samples=samples,
+                    sample_rate=sample_rate,
+                    sampled=False,
+                    total_frames=frame_count,
+                )
+
+            # Bounded strided sampling: cover the whole file with
+            # SAMPLE_WINDOW_COUNT windows whose combined size is capped at
+            # MAX_MONO_SAMPLES mono samples. Offsets are integer-computed, so
+            # the selection is deterministic for a given file/constant.
+            window_frames = MAX_MONO_SAMPLES // SAMPLE_WINDOW_COUNT
+            samples: list[float] = []
+            for index in range(SAMPLE_WINDOW_COUNT):
+                start = (frame_count - window_frames) * index // (
+                    SAMPLE_WINDOW_COUNT - 1
+                )
+                wav_file.setpos(start)
+                raw = wav_file.readframes(window_frames)
+                window = _decode_pcm(raw, sample_width, channels)
+                if window:
+                    samples.extend(window)
+            if not samples:
+                return None
+            return _DecodedPcm(
+                samples=samples,
+                sample_rate=sample_rate,
+                sampled=True,
+                total_frames=frame_count,
+            )
 
 
 def _decode_pcm(raw: bytes, sample_width: int, channels: int) -> list[float]:

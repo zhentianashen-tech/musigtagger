@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import unittest
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from musigtagger.engine.audio import (
     DSP_SOURCE,
     DSP_TAXONOMY_VERSION,
     DspSuggestionProvider,
+    compute_dsp_features,
 )
 
 TAXONOMY_DIR = Path(__file__).resolve().parents[1] / "taxonomy"
@@ -205,6 +207,27 @@ class DspSuggestionProviderTests(unittest.TestCase):
                 suggestion.evidence,
                 r"(energy|valence|tempo|flatness)=[\d.]",
             )
+
+
+class DspSpectrumCoverageTests(unittest.TestCase):
+    """F2: the capped spectral frame budget spans the whole track."""
+
+    def test_spectral_frames_span_body_not_just_intro(self) -> None:
+        sample_rate = 22050
+        intro = [
+            0.5 * math.sin(2.0 * math.pi * 150.0 * i / sample_rate)
+            for i in range(int(sample_rate * 1.0))
+        ]
+        body = [
+            0.5 * math.sin(2.0 * math.pi * 4000.0 * i / sample_rate)
+            for i in range(int(sample_rate * 1.0))
+        ]
+        measurement = compute_dsp_features(intro + body, sample_rate)
+
+        # A pure intro-only budget (~first 0.79 s) would sit near 150 Hz;
+        # spreading the frames across the whole buffer must pull the centroid
+        # toward the 4 kHz body (~2 kHz mix of 150 Hz + 4000 Hz).
+        self.assertGreater(measurement.spectral_centroid_hz, 1000.0)
 
 
 if __name__ == "__main__":

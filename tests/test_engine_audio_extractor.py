@@ -5,11 +5,13 @@ from __future__ import annotations
 import array
 import math
 import random
+import struct
 import tempfile
 import threading
 import unittest
 import wave
 from pathlib import Path
+from unittest import mock
 
 from musigtagger.contracts import AudioFeatures, TrackDescriptor
 from musigtagger.engine.audio import (
@@ -17,6 +19,7 @@ from musigtagger.engine.audio import (
     AudioFeatureExtractor,
     runtime_identifier,
 )
+from musigtagger.engine.audio import extractor as extractor_mod
 
 
 def _write_wav(
@@ -34,6 +37,70 @@ def _write_wav(
             frames.append(int(max(-1.0, min(1.0, value)) * 32767))
         wav_file.writeframes(frames.tobytes())
     return path.read_bytes()
+
+
+def _pcm_frames(samples_float: list[float], sample_width: int) -> bytes:
+    """Encode mono float samples ``[-1, 1]`` as little-endian integer PCM."""
+    if sample_width == 1:  # 8-bit unsigned
+        out = bytearray()
+        for value in samples_float:
+            out.append(int(max(0.0, min(1.0, (value + 1.0) / 2.0)) * 255))
+        return bytes(out)
+    if sample_width == 2:  # 16-bit signed
+        frames = array.array("h")
+        for value in samples_float:
+            frames.append(int(max(-1.0, min(1.0, value)) * 32767))
+        return frames.tobytes()
+    if sample_width == 3:  # 24-bit signed
+        out = bytearray()
+        for value in samples_float:
+            out += int(max(-1.0, min(1.0, value)) * 8388607).to_bytes(
+                3, "little", signed=True
+            )
+        return bytes(out)
+    if sample_width == 4:  # 32-bit signed
+        frames = array.array("i")
+        for value in samples_float:
+            frames.append(int(max(-1.0, min(1.0, value)) * 2147483647))
+        return frames.tobytes()
+    raise ValueError(f"unsupported sample_width {sample_width}")
+
+
+def _write_wav_pcm(
+    path: Path,
+    channels_data: list[list[float]],
+    sample_rate: int,
+    sample_width: int = 2,
+) -> None:
+    """Write an integer-PCM WAV from one float list per channel."""
+    channels = len(channels_data)
+    count = len(channels_data[0])
+    if any(len(channel) != count for channel in channels_data):
+        raise ValueError("all channels must have the same length")
+    interleaved = [
+        channels_data[channel][i] for i in range(count) for channel in range(channels)
+    ]
+    with wave.open(str(path), "wb") as wav_file:
+        wav_file.setnchannels(channels)
+        wav_file.setsampwidth(sample_width)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(_pcm_frames(interleaved, sample_width))
+
+
+def _write_float_wav(path: Path, samples: list[float], sample_rate: int) -> None:
+    """Hand-craft an IEEE-float WAV (format tag 3, non-PCM) for abstention."""
+    data = array.array("f", samples).tobytes()
+    fmt = struct.pack("<HHIIHH", 3, 1, sample_rate, sample_rate * 4, 4, 32)
+    fmt_chunk = b"fmt " + struct.pack("<I", len(fmt)) + fmt
+    data_chunk = b"data" + struct.pack("<I", len(data)) + data
+    wav = (
+        b"RIFF"
+        + struct.pack("<I", 4 + len(fmt_chunk) + len(data_chunk))
+        + b"WAVE"
+        + fmt_chunk
+        + data_chunk
+    )
+    path.write_bytes(wav)
 
 
 def _sine(sample_rate: int, seconds: float, freq: float = 440.0, amp: float = 0.5):
@@ -145,6 +212,39 @@ class AudioFeatureExtractorTests(unittest.TestCase):
         self.assertIsNotNone(features)
         self.assertIsNotNone(features.tempo_bpm)
 
+    def test_decodes_all_integer_sample_widths(self) -> None:
+        # 8/16/24/32-bit PCM must all decode with the same energy scaling.
+        for sample_width in (1, 2, 3, 4):
+            with self.subTest(sample_width=sample_width):
+                path = self.tempdir / f"tone-{sample_width}bit.wav"
+                _write_wav_pcm(
+                    path,
+                    [_sine(self.sample_rate, 2.0)],
+                    self.sample_rate,
+                    sample_width,
+                )
+                features = _extractor().extract(self._descriptor(path)).features
+                self.assertIsNotNone(features)
+                self.assertIsNotNone(features.energy)
+                self.assertIsNotNone(features.valence)
+                # A 0.5-amplitude sine has RMS ~0.354 -> energy ~0.59.
+                self.assertTrue(
+                    0.3 <= features.energy <= 0.8,
+                    (sample_width, features.energy),
+                )
+
+    def test_three_channel_wav_is_downmixed(self) -> None:
+        path = self.tempdir / "three-channel.wav"
+        tone = _sine(self.sample_rate, 2.0, freq=330.0)
+        _write_wav_pcm(path, [tone, tone, tone], self.sample_rate, sample_width=2)
+
+        features = _extractor().extract(self._descriptor(path)).features
+        self.assertIsNotNone(features)
+        self.assertIsNotNone(features.energy)
+        # Averaging (not summing) three channels keeps the level sane: summing
+        # would triple the RMS and push energy to its 1.0 clamp.
+        self.assertTrue(0.3 <= features.energy <= 0.8, features.energy)
+
     # -- purity / read-only -------------------------------------------------
 
     def test_extract_is_read_only(self) -> None:
@@ -182,6 +282,14 @@ class AudioFeatureExtractorTests(unittest.TestCase):
     def test_abstains_on_corrupt_wav_without_raising(self) -> None:
         path = self.tempdir / "corrupt.wav"
         path.write_bytes(b"not really a wave file")
+        descriptor = self._descriptor(path)
+        self.assertIsNone(_extractor().extract(descriptor).features)
+
+    def test_abstains_on_non_pcm_wav(self) -> None:
+        # IEEE-float WAV (format tag 3) is a decodable-by-header container that
+        # is not integer PCM; the floor must abstain rather than mis-decode it.
+        path = self.tempdir / "float.wav"
+        _write_float_wav(path, _sine(self.sample_rate, 1.0), self.sample_rate)
         descriptor = self._descriptor(path)
         self.assertIsNone(_extractor().extract(descriptor).features)
 
@@ -232,6 +340,28 @@ class AudioFeatureExtractorTests(unittest.TestCase):
             "dsp.runtime_id",
         ):
             self.assertIn(key, features.extra)
+
+    def test_long_track_uses_bounded_strided_sampling(self) -> None:
+        # F1: tracks longer than the sample bound must be covered by a bounded,
+        # deterministic set of strided windows and disclose the sampling.
+        path = self.tempdir / "long.wav"
+        _write_wav(path, _beat_track(self.sample_rate, 4.0, bpm=120), self.sample_rate)
+        descriptor = self._descriptor(path)
+        bound = 8000
+
+        with mock.patch.object(extractor_mod, "MAX_MONO_SAMPLES", bound):
+            features = _extractor().extract(descriptor).features
+
+        self.assertIsNotNone(features)
+        self.assertEqual(features.extra["dsp.sampling"], "strided-windows")
+        self.assertEqual(
+            features.extra["dsp.total_frames"], int(self.sample_rate * 4)
+        )
+        self.assertLessEqual(features.extra["dsp.analyzed_frames"], bound)
+
+        with mock.patch.object(extractor_mod, "MAX_MONO_SAMPLES", bound):
+            again = _extractor().extract(descriptor).features
+        self.assertEqual(features, again)
 
     def test_runtime_identifier_pins_device_and_python(self) -> None:
         identifier = runtime_identifier("cpu")
