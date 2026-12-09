@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from .backup import BackupError, BackupManager, BackupRecord
-from .config import AppConfig
+from .config import AppConfig, ProtectedPathError
 from .events import EventLog, review_outcome_event
 from .store import LibraryStore
 from .tagio import TagCodec
@@ -79,6 +79,36 @@ class BatchResult:
         return sum(1 for outcome in self.outcomes if outcome.ok)
 
 
+@dataclass(frozen=True)
+class PreviewTag:
+    facet: str
+    tag_id: str
+    label: str
+
+
+@dataclass(frozen=True)
+class PreviewTrack:
+    track_id: int
+    path: str
+    format: str | None
+    tags: tuple[PreviewTag, ...] = field(default_factory=tuple)
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ApplyPreview:
+    track_count: int
+    tracks: tuple[PreviewTrack, ...]
+
+    @property
+    def problems(self) -> tuple[PreviewTrack, ...]:
+        return tuple(track for track in self.tracks if track.error)
+
+    @property
+    def tag_count(self) -> int:
+        return sum(len(track.tags) for track in self.tracks)
+
+
 class ApplyService:
     """Applies reviewed tags, retries failed batches, and undoes them."""
 
@@ -102,6 +132,61 @@ class ApplyService:
         self.events = events
         self._clock = clock
         self.actor = actor
+
+    # -- preview ---------------------------------------------------------
+
+    def preview(self, *, track_ids: Sequence[int] | None = None) -> ApplyPreview:
+        """Compute what ``apply`` would write, without touching any file.
+
+        Mirrors ``apply`` selection and validation (accepted/edited rows plus
+        already-applied tags per track) and reports per-track problems such as
+        protected or missing paths, but performs no backup and no write.
+        """
+        rows = self.store.suggestions_with_status(WRITABLE_STATES, track_ids=track_ids)
+        if not rows:
+            raise NothingToApplyError(
+                "no accepted or edited suggestions to apply; review some tracks first"
+            )
+        self._validate(rows)
+        by_track: dict[int, list[sqlite3.Row]] = {}
+        for row in rows:
+            by_track.setdefault(int(row["track_id"]), []).append(row)
+        track_rows = [self._require_track(track_id) for track_id in by_track]
+        previews: list[PreviewTrack] = []
+        for track in track_rows:
+            track_id = int(track["id"])
+            path = str(track["path"])
+            final_ids = {str(row["final_tag_id"]) for row in by_track[track_id]}
+            for applied_row in self.store.suggestions_for_track(
+                track_id, statuses=("applied",)
+            ):
+                if applied_row["final_tag_id"]:
+                    final_ids.add(str(applied_row["final_tag_id"]))
+            error: str | None = None
+            try:
+                self.config.assert_writable(path)
+                if not Path(path).is_file():
+                    error = f"file is missing: {path}"
+            except ProtectedPathError as exc:
+                error = str(exc)
+            tags = tuple(
+                PreviewTag(
+                    facet=self.taxonomy.facet_for(tag_id),
+                    tag_id=tag_id,
+                    label=self.taxonomy.label(tag_id),
+                )
+                for tag_id in sorted(final_ids)
+            )
+            previews.append(
+                PreviewTrack(
+                    track_id=track_id,
+                    path=path,
+                    format=track["format"],
+                    tags=tags,
+                    error=error,
+                )
+            )
+        return ApplyPreview(track_count=len(track_rows), tracks=tuple(previews))
 
     # -- apply -----------------------------------------------------------
 
