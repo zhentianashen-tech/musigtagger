@@ -12,8 +12,11 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import musigtagger.app.staging as staging_mod
 from musigtagger.app.staging import (
+    MAX_STAGED_BYTES,
     AudioStaging,
     FfmpegUnavailableError,
     StagingCancelled,
@@ -33,7 +36,14 @@ def _ffmpeg() -> str | None:
 FFMPEG = _ffmpeg()
 
 
-def _sample(root: Path, name: str, *, codec: str, args: tuple[str, ...]) -> Path:
+def _sample(
+    root: Path,
+    name: str,
+    *,
+    codec: str,
+    args: tuple[str, ...],
+    duration: float = 0.2,
+) -> Path:
     path = root / name
     command = [
         "ffmpeg",
@@ -43,7 +53,7 @@ def _sample(root: Path, name: str, *, codec: str, args: tuple[str, ...]) -> Path
         "-f",
         "lavfi",
         "-i",
-        "sine=frequency=440:duration=0.2",
+        f"sine=frequency=440:duration={duration}",
         *args,
         "-c:a",
         codec,
@@ -128,6 +138,70 @@ class AudioStagingDecodeTests(unittest.TestCase):
         # The failed decode cleaned up after itself.
         self.assertEqual(list(self.staging_root.iterdir()), [])
 
+    def test_long_input_is_truncated_to_the_sample_bound(self) -> None:
+        # A source longer than the cap must decode to a bounded WAV (not the
+        # full track) so the staging disk cannot be filled, and the source is
+        # never mutated. The cap is shrunk so the regression is fast and
+        # deterministic: a 1.0 s FLAC decodes to ~0.25 s.
+        source = _sample(self.source, "long.flac", codec="flac", args=(), duration=1.0)
+        original = source.read_bytes()
+        with mock.patch.object(staging_mod, "MAX_STAGED_SECONDS", 0.25):
+            staging = self._staging()
+            wav = staging.decode_to_wav(source)
+        try:
+            self.assertTrue(wav.is_file())
+            info = _probe_wav(wav)
+            self.assertEqual(info["channels"], 1)
+            self.assertEqual(info["sample_rate"], 44100)
+            # Truncated to the 0.25 s cap (~11 025 samples), far short of the
+            # full 1.0 s (~44 100 samples), and under the hard byte bound.
+            self.assertLessEqual(info["frames"], int(0.25 * 44100) + 100)
+            self.assertLess(info["frames"], 44100 // 2)
+            self.assertLess(wav.stat().st_size, MAX_STAGED_BYTES)
+        finally:
+            staging.cleanup(wav)
+        # Source file is only ever read, never mutated or replaced.
+        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse(wav.exists())
+
+    def test_decode_timeout_removes_partial_output(self) -> None:
+        # A decoder that writes a partial file and then hangs must not leave
+        # that partial output behind when the wall-clock timeout fires.
+        fake = self.tempdir / "slow-ffmpeg"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "for last do :; done\n"
+            "printf 'partial' > \"$last\"\n"
+            "sleep 30\n"
+        )
+        fake.chmod(0o755)
+        source = self.source / "one.mp3"
+        source.write_bytes(b"the fake decoder ignores the input")
+        staging = AudioStaging(
+            ffmpeg=fake, temp_root=self.staging_root, decode_timeout=0.3
+        )
+        with self.assertRaises(StagingDecodeError):
+            staging.decode_to_wav(source)
+        self.assertEqual(list(self.staging_root.iterdir()), [])
+
+    def test_oversized_output_is_refused_and_removed(self) -> None:
+        # Defense-in-depth: even if a decoder returns success, an output past
+        # the hard byte bound must be refused and removed.
+        fake = self.tempdir / "oversized-ffmpeg"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "for last do :; done\n"
+            "dd if=/dev/zero of=\"$last\" bs=1048576 count=9 2>/dev/null\n"
+        )
+        fake.chmod(0o755)
+        source = self.source / "one.mp3"
+        source.write_bytes(b"the fake decoder ignores the input")
+        staging = AudioStaging(ffmpeg=fake, temp_root=self.staging_root)
+        with self.assertRaises(StagingDecodeError) as caught:
+            staging.decode_to_wav(source)
+        self.assertIn("oversized", str(caught.exception))
+        self.assertEqual(list(self.staging_root.iterdir()), [])
+
 
 class FfmpegDiscoveryTests(unittest.TestCase):
     def test_find_ffmpeg_missing_path_raises(self) -> None:
@@ -148,9 +222,11 @@ def _probe_wav(path: Path) -> dict[str, object]:
     data = path.read_bytes()
     assert data[:4] == b"RIFF"
     assert data[8:12] == b"WAVE"
-    # Walk chunks to find fmt and confirm pcm_s16le + channels + rate.
+    # Walk chunks to find fmt (codec/channels/rate) and count data frames.
     offset = 12
     fmt: dict[str, object] = {}
+    block_align = 0
+    frames = 0
     while offset + 8 <= len(data):
         chunk_id = data[offset : offset + 4]
         size = int.from_bytes(data[offset + 4 : offset + 8], "little")
@@ -160,13 +236,16 @@ def _probe_wav(path: Path) -> dict[str, object]:
             channels = int.from_bytes(body[2:4], "little")
             sample_rate = int.from_bytes(body[4:8], "little")
             bits = int.from_bytes(body[14:16], "little")
+            block_align = int.from_bytes(body[12:14], "little")
             fmt = {
                 "codec": "pcm_s16le" if (audio_format == 1 and bits == 16) else f"format={audio_format}",
                 "channels": channels,
                 "sample_rate": sample_rate,
             }
-            break
+        elif chunk_id == b"data" and block_align:
+            frames = size // block_align
         offset += 8 + size + (size & 1)
+    fmt["frames"] = frames
     return fmt
 
 
