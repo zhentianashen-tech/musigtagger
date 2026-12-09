@@ -1,0 +1,200 @@
+"""Bounded temporary WAV staging for the opt-in audio scan.
+
+The engine's accepted DSP floor decodes uncompressed WAV only. Real-container
+decoding (MP3/FLAC/Ogg) is application-integration work, and this module does
+it by shelling out to a *verified local* ``ffmpeg``: one bounded, temporary
+16-bit mono 44.1 kHz WAV per track, used only for feature extraction and
+deleted immediately afterwards.
+
+Safety properties enforced here:
+
+* the source file is only ever *read* (``ffmpeg -i source``) and is never
+  mutated or replaced;
+* the temporary WAV is written under a dedicated staging root that the caller
+  places outside any protected source root;
+* the decode is strictly bounded (sample rate/channels are forced, stderr is
+  capped by ``-v error``, and the process is capped by a timeout), so a
+  pathological file cannot exhaust memory or disk.
+
+The staging step makes no tagging decision and no inference claim; it just
+produces decoder PCM for the pure DSP recipes.
+"""
+
+from __future__ import annotations
+
+import secrets
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+class AudioStagingError(Exception):
+    """Base class for decoder-staging failures."""
+
+
+class FfmpegUnavailableError(AudioStagingError):
+    """No usable local ffmpeg was found or it did not answer ``-version``."""
+
+
+class StagingDecodeError(AudioStagingError):
+    """ffmpeg failed to decode a source file into a temporary WAV."""
+
+
+class StagingCancelled(AudioStagingError):
+    """The run's cancellation token was set before or after a decode."""
+
+
+@dataclass(frozen=True, slots=True)
+class FfmpegInfo:
+    """A verified local ffmpeg binary and the version it reported."""
+
+    path: Path
+    version: str
+
+
+def find_ffmpeg(path: str | Path | None = None) -> Path:
+    """Locate an ffmpeg binary without running it.
+
+    ``path`` (from ``--ffmpeg``) may be a full binary path or a bare name on
+    ``PATH``. When omitted, ``PATH`` is searched. Raises
+    :class:`FfmpegUnavailableError` with the operator's next step.
+    """
+    if path is not None:
+        candidate = Path(path)
+        if candidate.is_file():
+            return candidate.resolve()
+        resolved = shutil.which(str(path))
+        if resolved is None:
+            raise FfmpegUnavailableError(
+                f"ffmpeg not found at {str(path)!r}; install it "
+                "(e.g. 'brew install ffmpeg') or pass --ffmpeg <path>"
+            )
+        return Path(resolved)
+    resolved = shutil.which("ffmpeg")
+    if resolved is None:
+        raise FfmpegUnavailableError(
+            "ffmpeg not found on PATH; install it (e.g. 'brew install ffmpeg') "
+            "or pass --ffmpeg <path>. Audio scanning requires a local decoder."
+        )
+    return Path(resolved)
+
+
+def verify_ffmpeg(path: str | Path | None = None, *, timeout: float = 10.0) -> FfmpegInfo:
+    """Verify that a local ffmpeg answers ``-version`` and return its info.
+
+    Version-checking proves a real decoder is available before any source file
+    is touched; a missing or broken binary fails the whole audio scan up front
+    instead of being discovered per-track.
+    """
+    binary = find_ffmpeg(path)
+    try:
+        completed = subprocess.run(
+            [str(binary), "-version"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise FfmpegUnavailableError(
+            f"cannot run ffmpeg at {binary}: {exc}"
+        ) from exc
+    if completed.returncode != 0:
+        raise FfmpegUnavailableError(
+            f"ffmpeg at {binary} exited {completed.returncode}: "
+            f"{completed.stderr.strip() or completed.stdout.strip()}"
+        )
+    first_line = completed.stdout.splitlines()[0] if completed.stdout else ""
+    # "ffmpeg version 6.1.1 Copyright ..." -> "6.1.1"
+    version = ""
+    if first_line.lower().startswith("ffmpeg version "):
+        version = first_line.split()[2]
+    if not version:
+        raise FfmpegUnavailableError(
+            f"ffmpeg at {binary} did not report a version in -version output"
+        )
+    return FfmpegInfo(path=binary, version=version)
+
+
+class AudioStaging:
+    """Decode source containers to bounded temporary WAV files."""
+
+    def __init__(
+        self,
+        *,
+        ffmpeg: str | Path,
+        temp_root: str | Path,
+        cancel: Any = None,
+    ) -> None:
+        self.ffmpeg = Path(ffmpeg)
+        self.temp_root = Path(temp_root)
+        self.cancel = cancel
+
+    # -- cancellation ----------------------------------------------------
+
+    def _check_cancel(self) -> None:
+        token = self.cancel
+        if token is None:
+            return
+        cancelled = token.is_set() if hasattr(token, "is_set") else bool(token)
+        if cancelled:
+            raise StagingCancelled("audio staging cancelled")
+
+    # -- decode ----------------------------------------------------------
+
+    def decode_to_wav(self, source: Path) -> Path:
+        """Decode ``source`` to a temporary 16-bit mono 44.1 kHz WAV.
+
+        Returns the temporary path; the caller owns deleting it via
+        :meth:`cleanup`. The source is never written.
+        """
+        self._check_cancel()
+        self.temp_root.mkdir(parents=True, exist_ok=True)
+        output = self.temp_root / f"{source.name}-{secrets.token_hex(4)}.wav"
+        command = [
+            str(self.ffmpeg),
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            str(source),
+            "-ac",
+            "1",
+            "-ar",
+            "44100",
+            "-c:a",
+            "pcm_s16le",
+            str(output),
+        ]
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=120.0,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise StagingDecodeError(
+                f"ffmpeg failed to decode {source.name}: {exc}"
+            ) from exc
+        self._check_cancel()
+        if completed.returncode != 0:
+            self.cleanup(output)
+            raise StagingDecodeError(
+                f"ffmpeg could not decode {source.name}: "
+                f"{completed.stderr.strip() or 'unknown decoder error'}"
+            )
+        if not output.is_file() or output.stat().st_size == 0:
+            self.cleanup(output)
+            raise StagingDecodeError(
+                f"ffmpeg produced no audio for {source.name}"
+            )
+        return output
+
+    def cleanup(self, wav_path: Path) -> None:
+        """Best-effort removal of a temporary staged WAV."""
+        try:
+            wav_path.unlink(missing_ok=True)
+        except OSError:  # pragma: no cover - cleanup must never mask a result
+            pass

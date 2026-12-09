@@ -46,6 +46,47 @@ def suggestion_event(
     }
 
 
+def analysis_event(
+    *,
+    run_id: str,
+    taxonomy_version: str,
+    track_path: str,
+    track_format: str | None,
+    analysis_config: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build the §12 ``analysis`` envelope for one analyzed track.
+
+    Emitted outside the extractor/provider calls, once per track that actually
+    received audio features. ``analysis_config`` records the provider/model/
+    runtime actually used (the DSP floor in this slice), so a suggestion can
+    always be traced to its real configuration.
+    """
+    return {
+        "event": "analysis",
+        "event_version": EVENT_VERSION,
+        "run_id": run_id,
+        "taxonomy_version": taxonomy_version,
+        "track": {"path": track_path, "format": track_format},
+        "analysis_config": dict(analysis_config),
+    }
+
+
+def taxonomy_repin_event(
+    *,
+    from_version: str,
+    to_version: str,
+    actor: str = "local-user",
+) -> dict[str, Any]:
+    """Build the §12 ``taxonomy_repin`` envelope for an explicit re-pin."""
+    return {
+        "event": "taxonomy_repin",
+        "event_version": EVENT_VERSION,
+        "from_version": from_version,
+        "to_version": to_version,
+        "actor": actor,
+    }
+
+
 def review_outcome_event(
     *,
     run_id: str,

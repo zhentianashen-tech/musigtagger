@@ -108,15 +108,108 @@ carry the payload's extension, so the app's adapter asks `decode()` for it,
 writes to a correctly suffixed temporary file, and renames it into place; the
 engine still owns decoding, tag restoration, and cover embedding.
 
+## Opt-in local DSP audio analysis (Phase 2, MUSI-47)
+
+Phase 2 adds an **opt-in** local audio analysis path. It is off by default: a
+normal `scan` is metadata-only, exactly as in Phase 1. Enabling it is a
+two-step, deliberately visible operator action — re-pin the library taxonomy to
+`1.1.0`, then pass `--audio` to `scan`.
+
+What actually runs is the accepted **weight-free DSP floor** (the engine's
+pure-DSP provider, `source=audio.dsp-rules`, confidence capped at 0.70). It
+loads **no neural model weights** and makes **no discrepancy claim**; the DSP
+floor is the only accepted audio path in this slice. `--models-root` is
+reserved for future verified weights (`audio.model` / `audio.model.musicnn`),
+which are not part of this deliverable.
+
+```bash
+# 1. inspect the current pin and what is available on disk
+python -m musigtagger.app --taxonomy-dir taxonomy taxonomy status
+python -m musigtagger.app --taxonomy-dir taxonomy taxonomy status --json
+
+# 2. opt in: re-pin forward to 1.1.0 (PATCH/MINOR only; MAJOR/backwards refused)
+python -m musigtagger.app --taxonomy-dir taxonomy taxonomy upgrade --to 1.1.0
+
+# 3. opt-in audio scan (requires ffmpeg on PATH for MP3/FLAC/Ogg WAV staging)
+python -m musigtagger.app --library-root ~/Music/import-converted scan --audio --no-network
+
+# 4. the same review / apply / undo flow as metadata, now including audio
+python -m musigtagger.app review list --source audio.dsp-rules
+python -m musigtagger.app review accept --all
+python -m musigtagger.app apply --dry-run
+python -m musigtagger.app apply
+python -m musigtagger.app undo --batch 1
+
+# 5. provenance: what ran, and the no-silent-downgrade summary
+python -m musigtagger.app runs
+python -m musigtagger.app runs --json
+python -m musigtagger.app history --run <run-id>
+```
+
+Properties:
+
+- **Metadata-only remains the default.** Without `--audio`, a scan produces
+  `run_kind: "scan"` and never emits `audio.dsp-rules` suggestions.
+- **The pin is the gate.** `scan --audio` on a library still pinned to `1.0.0`
+  fails with an actionable error (`taxonomy upgrade --to 1.1.0`) instead of
+  silently downgrading or guessing. `taxonomy upgrade` is forward-only
+  (same-MAJOR PATCH/MINOR bumps); a backwards or MAJOR re-pin is refused, as is
+  any bump that would drop a currently-known tag id. Each re-pin appends an
+  audit row (`taxonomy_pins`) and a `taxonomy_repin` event.
+- **Real containers are decoded to bounded temporary WAV staging.**
+  MP3/FLAC/Ogg files are read by the app's bounded staging helper (ffmpeg →
+  16-bit mono 44.1 kHz WAV, capped at 4M samples ≈ 90 s), decoded read-only,
+  and deleted immediately after feature extraction. Source files are never
+  mutated. If ffmpeg is unavailable, the audio scan skips cleanly with an
+  explicit message; metadata-only scanning is unaffected.
+- **Provenance is persisted.** Each scan/analysis records a `runs` row
+  (schema v4) with the exact `analysis_config` (facets, source, `model=None`),
+  the taxonomy version, and the one-line DSP-floor disclosure. `runs` and
+  `history --run` expose it. A `taxonomy_repin` event and the run's summary
+  carry the "no silent downgrade" disclosure.
+
+### Disposable sample library (demo)
+
+To exercise the audio path without touching real files, generate a tiny
+three-format library and drive the whole workflow:
+
+```bash
+mkdir -p /tmp/musigtagger-demo/library /tmp/musigtagger-demo/work
+ffmpeg -v error -y -f lavfi -i "sine=frequency=440:duration=0.2" \
+  -c:a flac /tmp/musigtagger-demo/library/one.flac
+ffmpeg -v error -y -f lavfi -i "sine=frequency=440:duration=0.2" \
+  -c:a libmp3lame /tmp/musigtagger-demo/library/two.mp3
+ffmpeg -v error -y -f lavfi -i "sine=frequency=440:duration=0.2" \
+  -ac 2 -strict experimental -c:a vorbis /tmp/musigtagger-demo/library/three.ogg
+
+cd /tmp/musigtagger-demo/work
+python -m musigtagger.app --library-root ../library --taxonomy-dir /path/to/taxonomy \
+  taxonomy upgrade --to 1.1.0
+python -m musigtagger.app --library-root ../library --taxonomy-dir /path/to/taxonomy \
+  scan --audio --no-network
+python -m musigtagger.app review list
+python -m musigtagger.app review accept --all
+python -m musigtagger.app apply --dry-run
+python -m musigtagger.app apply
+python -m musigtagger.app undo --batch 1
+python -m musigtagger.app runs
+```
+
+The library is disposable: delete `/tmp/musigtagger-demo` when done. The same
+flow is encoded in `tests/test_audio_workflow_e2e.py`, which is skipped when
+ffmpeg is missing.
+
 ## Where the pieces are
 
 | Concern | Module |
 |---|---|
 | Configuration, write guard | `app/config.py` |
-| SQLite repository (schema v1) | `app/store.py` |
+| SQLite repository (schema v4) | `app/store.py` |
 | Review state machine | `app/review.py` |
 | Scan trigger + provider execution | `app/ingest.py` |
 | Batch `.ncm` → MP3/FLAC conversion (step 0) | `app/convert.py` |
+| Audio pipeline wiring + DSP-floor disclosure | `app/audio.py` |
+| Bounded temporary WAV staging (ffmpeg) | `app/staging.py` |
 | Taxonomy loading/labels/validation | `app/taxonomy_service.py` |
 | Taxonomy tag → tag-field projection | `app/tagmap.py` |
 | mutagen tag I/O (only file-tag writer) | `app/tagio.py` |
@@ -225,11 +318,14 @@ copies cannot smuggle a write into the source.
 
 `events.jsonl` is the product's tagging history and the evaluation harness's
 input (`CONTRACTS.md` §4): one JSON object per line, `event_version: 1`, with
-`suggestion` and `review_outcome` families, `run_id`, `taxonomy_version`, track
-path, tag id, confidence/source/evidence, and before/after review states.
-`/history` shows the tail. Emission is best-effort by contract: a broken log
-cannot block or change a write. `write_batches` + `tag_backups` add the
-operational history (what was written, what was backed up, what was restored).
+`suggestion` and `review_outcome` families, plus Phase 2's `analysis` and
+`taxonomy_repin` families, `run_id`, `taxonomy_version`, track path, tag id,
+confidence/source/evidence, and before/after review states. `/history` shows
+the tail. Emission is best-effort by contract: a broken log cannot block or
+change a write. `write_batches` + `tag_backups` add the operational history
+(what was written, what was backed up, what was restored); `runs` (schema v4)
+records each scan/analysis with its exact analysis configuration, and
+`taxonomy_pins` is the append-only audit of taxonomy re-pins.
 
 ## Test-data protocol
 
@@ -305,3 +401,12 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 7. **Scanner/provider wiring is pending MUSI-7.** The app runs end to end with
    any conforming `--scanner`/`--provider`; the bundled fallback scanner is a
    stopgap.
+8. **Audio analysis is the weight-free DSP floor only.** The opt-in `--audio`
+   scan loads no neural weights and makes no discrepancy claim; `audio.model`
+   / `audio.model.musicnn` are reserved for future verified weights and are
+   not part of this slice. DSP confidence is capped at 0.70.
+9. **Audio scanning needs a local ffmpeg** for MP3/FLAC/Ogg → WAV staging. WAV
+   is decoded by the stdlib extractor; other containers abstain per track. The
+   staging WAV is bounded (16-bit mono 44.1 kHz, ≤4M samples) and deleted
+   immediately; source files are read-only. Without ffmpeg, audio scanning
+   skips cleanly and metadata-only scanning is unaffected.

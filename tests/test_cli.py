@@ -446,6 +446,72 @@ class StatusHistoryTests(CliTestCase):
         self.assertIn("events (tail)", out)
 
 
+class RunProvenanceCliTests(CliTestCase):
+    """The scan now persists a run; ``runs`` and ``history --run`` expose it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        make_library(self.library, 2)
+        self.scan()
+
+    def test_runs_json_lists_the_scan_run(self) -> None:
+        code, payload = self.run_json("runs", "--json")
+        self.assertEqual(payload["command"], "runs")
+        self.assertEqual(len(payload["runs"]), 1)
+        run = payload["runs"][0]
+        self.assertEqual(run["kind"], "scan")
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual(run["taxonomy_version"], "1.0.0")
+        self.assertEqual(run["progress_done"], 2)
+        self.assertIsNone(run["analysis_config"])
+
+    def test_runs_human(self) -> None:
+        code, out, err = self.run_cli("runs")
+        self.assertEqual(code, 0)
+        self.assertIn("[scan]", out)
+        self.assertIn("completed", out)
+
+    def test_history_run_json(self) -> None:
+        run_id = self.context.store.list_runs()[0]["id"]
+        code, payload = self.run_json("history", "--run", run_id, "--json")
+        self.assertEqual(payload["command"], "history")
+        self.assertEqual(payload["run"]["id"], run_id)
+        self.assertEqual(payload["run"]["kind"], "scan")
+
+    def test_history_run_unknown_id(self) -> None:
+        code, out, err = self.run_cli("history", "--run", "nope")
+        self.assertEqual(code, 1)
+        self.assertIn("does not exist", err)
+
+
+class RetryCliTests(CliTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        make_library(self.library, 2)
+        self.scan()
+        self.context.review.batch_accept(track_ids=self.all_track_ids())
+
+    def test_retry_completes_a_failed_apply_batch(self) -> None:
+        paths = sorted(row["path"] for row in self.context.store.list_tracks(limit=10))
+        self.tagger.write_error_on.add(paths[0])
+        code, out, err = self.run_cli("apply", "--json")
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertEqual(payload["status"], "failed")
+        batch_id = payload["batch_id"]
+
+        # Clear the failure and retry only the remaining track(s).
+        self.tagger.write_error_on.clear()
+        code2, out2, err2 = self.run_cli("retry", "--batch", str(batch_id), "--json")
+        self.assertEqual(code2, 0)
+        retried = json.loads(out2)
+        self.assertEqual(retried["command"], "retry")
+        self.assertEqual(retried["status"], "completed")
+        self.assertEqual(retried["succeeded"], 1)
+        for path in paths:
+            self.assertIn(b"<<MUSICTAGGER-TAGS>>", Path(path).read_bytes())
+
+
 class HybridCliGuiE2ETests(CliTestCase):
     """CLI scan/triage -> GUI inspect and edit -> apply -> CLI byte-exact undo."""
 

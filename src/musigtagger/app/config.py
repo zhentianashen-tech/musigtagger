@@ -13,6 +13,8 @@ undone. The source library (``/test-data/music-source``) is protected by default
 from __future__ import annotations
 
 import os
+import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
@@ -32,6 +34,24 @@ class ProtectedPathError(Exception):
             f"refusing to write {self.path!r}: it is under the protected "
             f"read-only source root {self.root!r}"
         )
+
+
+def default_models_root() -> Path:
+    """Platform default for verified model weights (none shipped in this slice)."""
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    elif os.name == "nt":
+        base = Path(os.environ.get("APPDATA") or Path.home())
+    else:
+        base = Path(
+            os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")
+        )
+    return base / "musigtagger" / "models"
+
+
+def default_staging_root() -> Path:
+    """Platform default for the bounded temporary WAV staging area."""
+    return Path(tempfile.gettempdir()) / "musigtagger-staging"
 
 
 def _absolute(path: str | Path, *, base: Path | None = None) -> Path:
@@ -75,6 +95,21 @@ class AppConfig:
     language: str = "en"
     actor: str = "local-user"
     page_size: int = 25
+    #: Opt-in audio analysis (MUSI-47): off by default, metadata-only stays the
+    #: default. When on, the scan runs the accepted weight-free DSP floor behind
+    #: bounded temporary WAV staging for MP3/FLAC/Ogg.
+    audio_enabled: bool = False
+    #: Feature-extractor port override (``module:Attribute``); default is the
+    #: engine's ``AudioFeatureExtractor`` (weight-free DSP floor).
+    feature_extractor_spec: str | None = None
+    #: Root for verified model weights (read-only seam; unused by the DSP floor).
+    models_root: Path = field(default_factory=default_models_root)
+    #: Optional ffmpeg binary path; otherwise resolved from PATH.
+    ffmpeg_path: str | None = None
+    #: Runtime device for the future model chain (DSP floor always runs on CPU).
+    audio_device: str = "cpu"
+    #: Dedicated root for the temporary WAV staging files (outside any source).
+    staging_root: Path = field(default_factory=default_staging_root)
 
     def __post_init__(self) -> None:
         for name in (
@@ -89,6 +124,10 @@ class AppConfig:
             raise ConfigError("taxonomy_version must be a non-empty string")
         if self.page_size < 1:
             raise ConfigError("page_size must be >= 1")
+        if not isinstance(self.audio_device, str) or not self.audio_device:
+            raise ConfigError("audio_device must be a non-empty string")
+        object.__setattr__(self, "models_root", _absolute(self.models_root))
+        object.__setattr__(self, "staging_root", _absolute(self.staging_root))
         roots: list[Path] = []
         for root in self.protected_roots:
             roots.append(_absolute(root))
@@ -147,6 +186,22 @@ class AppConfig:
             language=str(values.get("language", "en")),
             actor=str(values.get("actor", "local-user")),
             page_size=int(values.get("page_size", 25)),  # type: ignore[arg-type]
+            audio_enabled=bool(values.get("audio_enabled", False)),
+            feature_extractor_spec=(
+                str(values["feature_extractor_spec"])
+                if values.get("feature_extractor_spec")
+                else None
+            ),
+            models_root=_absolute(
+                str(values.get("models_root", default_models_root())), base=base
+            ),
+            ffmpeg_path=(
+                str(values["ffmpeg_path"]) if values.get("ffmpeg_path") else None
+            ),
+            audio_device=str(values.get("audio_device", "cpu")),
+            staging_root=_absolute(
+                str(values.get("staging_root", default_staging_root())), base=base
+            ),
         )
 
     # -- write safety ----------------------------------------------------

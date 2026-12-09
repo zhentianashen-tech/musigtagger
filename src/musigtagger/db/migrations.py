@@ -17,7 +17,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Final
 
-SCHEMA_VERSION: Final[int] = 3
+SCHEMA_VERSION: Final[int] = 4
 
 #: version -> (human description, packaged SQL file)
 _MIGRATIONS: Final[dict[int, tuple[str, str]]] = {
@@ -36,6 +36,12 @@ _MIGRATIONS: Final[dict[int, tuple[str, str]]] = {
         "era-lookup query fix actually re-runs instead of being masked by "
         "stale no-match rows (additive; leader-directed via the reopened issue)",
         "schema_v3.sql",
+    ),
+    4: (
+        "schema v4: analysis run provenance (runs) and taxonomy re-pin audit "
+        "(taxonomy_pins) — additive evidence trail for the MUSI-47 opt-in audio "
+        "slice; no existing table, column, or constraint meaning changes",
+        "schema_v4.sql",
     ),
 }
 

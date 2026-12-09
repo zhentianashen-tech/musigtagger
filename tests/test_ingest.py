@@ -17,7 +17,7 @@ class IngestTests(AppTestCase):
         events = [event for event in self.events() if event["event"] == "suggestion"]
         self.assertEqual(len(events), 8)
         self.assertEqual(events[0]["taxonomy_version"], self.context.taxonomy.version)
-        self.assertEqual(events[0]["run_id"], "run-test")
+        self.assertEqual(events[0]["run_id"], "run-test-0")
 
     def test_rescan_does_not_duplicate_suggestions(self) -> None:
         make_library(self.library, 2)

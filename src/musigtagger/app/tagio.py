@@ -150,7 +150,9 @@ class MutagenTagger:
         # Vorbis comment keys are case-insensitive and mutagen normalises them to
         # lowercase in ``keys()``; the application's canonical field names are
         # uppercase (``GENRE``, ``ERA``, …), so restore that form on read.
-        if type(tags).__name__ in ("VCommentDict", "VCFLACDict"):
+        # ``mutagen._vorbis.VCommentDict`` covers FLAC (``VCFLACDict``) and Ogg
+        # Vorbis (``OggVCommentDict``) comment dicts alike.
+        if isinstance(tags, mutagen._vorbis.VCommentDict):
             return {
                 str(key).upper(): [str(value) for value in tags[key]]
                 for key in keys
@@ -171,7 +173,7 @@ class MutagenTagger:
             tags = audio.tags
         if isinstance(tags, mutagen.id3.ID3):
             self._write_id3(mutagen, tags, fields)
-        elif type(tags).__name__ in ("VCommentDict", "VCFLACDict"):
+        elif isinstance(tags, mutagen._vorbis.VCommentDict):
             self._write_vorbis(tags, fields)
         else:
             raise UnsupportedTagContainerError(_format_name(audio))
@@ -243,9 +245,8 @@ class MutagenTagger:
         if audio is None:
             return False
         tags = audio.tags
-        return isinstance(tags, mutagen.id3.ID3) or type(tags).__name__ in (
-            "VCommentDict",
-            "VCFLACDict",
+        return isinstance(tags, mutagen.id3.ID3) or isinstance(
+            tags, mutagen._vorbis.VCommentDict
         )
 
 

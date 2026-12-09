@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Sequence
 
-from ..contracts import SuggestionProvider
+from ..contracts import SuggestionProvider, TaxonomyVersionMismatch
 from .backup import BackupManager
 from .config import AppConfig
 from .events import EventLog
@@ -23,7 +23,7 @@ from .ingest import (
 from .review import ReviewService
 from .store import LibraryStore
 from .tagio import MutagenTagger, TagCodec
-from .taxonomy_service import TaxonomyService
+from .taxonomy_service import SUPPORTED_TAXONOMY_VERSIONS, TaxonomyService
 from .util import Clock, utc_now_iso
 from .writer import ApplyService
 
@@ -59,7 +59,15 @@ def build_context(
         taxonomy_version=config.taxonomy_version,
         clock=clock,
     )
-    taxonomy = TaxonomyService(config.taxonomy_dir, config.taxonomy_version)
+    # The library's pinned version is authoritative for every command after an
+    # explicit re-pin; ``config.taxonomy_version`` only bootstraps a new library.
+    effective_version = store.pinned_taxonomy_version()
+    if effective_version not in SUPPORTED_TAXONOMY_VERSIONS:
+        store.close()
+        raise TaxonomyVersionMismatch(
+            effective_version, list(SUPPORTED_TAXONOMY_VERSIONS)
+        )
+    taxonomy = TaxonomyService(config.taxonomy_dir, effective_version)
     events = EventLog(config.events_path, clock=clock)
     selected_codec = codec or MutagenTagger()
     backups = BackupManager(config, store, selected_codec, clock=clock)

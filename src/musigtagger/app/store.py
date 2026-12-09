@@ -20,11 +20,13 @@ from typing import Iterable, Sequence
 
 from ..contracts import TrackDescriptor
 from ..db import initialize_database
-from .util import Clock, utc_now_iso
+from .util import Clock, is_taxonomy_repin_allowed, utc_now_iso
 
 REVIEW_STATES = ("suggested", "accepted", "edited", "rejected", "applied")
 BATCH_KINDS = ("apply", "undo")
 BATCH_STATES = ("pending", "completed", "failed", "undone")
+RUN_KINDS = ("scan", "analyze", "apply", "undo")
+RUN_STATES = ("running", "completed", "failed", "cancelled")
 
 
 class StoreError(Exception):
@@ -41,6 +43,10 @@ class TaxonomyPinError(StoreError):
             f"library is pinned to taxonomy {pinned!r} but the application is "
             f"configured for {requested!r}; refusing to mix taxonomy versions"
         )
+
+
+class TaxonomyRepinError(StoreError):
+    """A taxonomy re-pin was refused (backwards, MAJOR, or lossy)."""
 
 
 def _in_clause(count: int) -> str:
@@ -86,6 +92,15 @@ class LibraryStore:
     # -- taxonomy pinning ------------------------------------------------
 
     def _pin_taxonomy(self, version: str) -> None:
+        """Record the initial pin, or adopt an existing one as authoritative.
+
+        ``version`` only bootstraps a brand-new library. Once a library is
+        pinned, that pin wins: a caller that passes a different version is not
+        allowed to silently remap the library — the effective pin stays the
+        stored one and the caller sees it via :meth:`pinned_taxonomy_version`.
+        Cross-version safety lives one layer up: the app refuses to *load* a
+        pinned version it does not ship.
+        """
         with self._lock:
             row = self._execute(
                 "SELECT value FROM library_meta WHERE key = 'taxonomy_version'"
@@ -96,8 +111,6 @@ class LibraryStore:
                     (version,),
                 )
                 self.connection.commit()
-            elif row["value"] != version:
-                raise TaxonomyPinError(row["value"], version)
 
     def pinned_taxonomy_version(self) -> str:
         with self._lock:
@@ -107,6 +120,46 @@ class LibraryStore:
         if row is None:  # pragma: no cover - the constructor always pins
             raise StoreError("library has no pinned taxonomy version")
         return str(row["value"])
+
+    def repin_taxonomy(
+        self, from_version: str, to_version: str, *, actor: str
+    ) -> str:
+        """Re-pin the library to ``to_version`` and record the audit row.
+
+        Only forward, same-MAJOR (PATCH/MINOR) bumps are allowed; backwards and
+        MAJOR re-pins are refused (a rename/removal needs a leader-owned
+        migration, never an implicit application-side change).
+        """
+        if not is_taxonomy_repin_allowed(from_version, to_version):
+            raise TaxonomyRepinError(
+                f"refusing to re-pin from {from_version!r} to {to_version!r}: "
+                "only forward PATCH/MINOR bumps within the same MAJOR version "
+                "are allowed"
+            )
+        with self._lock:
+            pinned = self.pinned_taxonomy_version()
+            if pinned != from_version:
+                raise TaxonomyRepinError(
+                    f"cannot re-pin: library is pinned to {pinned!r}, not "
+                    f"{from_version!r}"
+                )
+            self._execute(
+                "UPDATE library_meta SET value = ? WHERE key = 'taxonomy_version'",
+                (to_version,),
+            )
+            self._execute(
+                "INSERT INTO taxonomy_pins (from_version, to_version, actor, "
+                "created_at) VALUES (?, ?, ?, ?)",
+                (from_version, to_version, actor, self._now()),
+            )
+            self.connection.commit()
+        return to_version
+
+    def list_taxonomy_pins(self, *, limit: int = 50) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._execute(
+                "SELECT * FROM taxonomy_pins ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
 
     # -- tracks ----------------------------------------------------------
 
@@ -120,7 +173,7 @@ class LibraryStore:
         """Insert or refresh one track; returns its ``tracks.id``."""
         now = self._now()
         features_json = (
-            json.dumps(descriptor.features.extra, sort_keys=True)
+            json.dumps(dict(descriptor.features.extra), sort_keys=True)
             if descriptor.features is not None
             else None
         )
@@ -575,6 +628,89 @@ class LibraryStore:
         with self._lock:
             return self._execute(
                 "SELECT * FROM write_batches ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+
+    # -- runs (analysis provenance) -------------------------------------
+
+    def start_run(
+        self,
+        *,
+        run_id: str,
+        kind: str,
+        taxonomy_version: str,
+        analysis_config_json: str | None = None,
+        summary: str | None = None,
+    ) -> None:
+        if kind not in RUN_KINDS:
+            raise StoreError(f"unknown run kind {kind!r}")
+        now = self._now()
+        with self._lock:
+            self._execute(
+                "INSERT INTO runs (id, kind, status, taxonomy_version, "
+                "analysis_config_json, summary, progress_done, progress_total, "
+                "started_at, updated_at) VALUES (?, ?, 'running', ?, ?, ?, 0, 0, ?, ?)",
+                (run_id, kind, taxonomy_version, analysis_config_json, summary, now, now),
+            )
+            self.connection.commit()
+
+    def update_run(
+        self,
+        run_id: str,
+        *,
+        status: str | None = None,
+        progress_done: int | None = None,
+        progress_total: int | None = None,
+        summary: str | None = None,
+    ) -> None:
+        assignments: list[str] = []
+        parameters: list[object] = []
+        if status is not None:
+            if status not in RUN_STATES:
+                raise StoreError(f"unknown run state {status!r}")
+            assignments.append("status = ?")
+            parameters.append(status)
+        if progress_done is not None:
+            assignments.append("progress_done = ?")
+            parameters.append(int(progress_done))
+        if progress_total is not None:
+            assignments.append("progress_total = ?")
+            parameters.append(int(progress_total))
+        if summary is not None:
+            assignments.append("summary = ?")
+            parameters.append(summary)
+        if not assignments:
+            return
+        assignments.append("updated_at = ?")
+        parameters.append(self._now())
+        parameters.append(run_id)
+        with self._lock:
+            self._execute(
+                f"UPDATE runs SET {', '.join(assignments)} WHERE id = ?",
+                parameters,
+            )
+            self.connection.commit()
+
+    def finish_run(self, run_id: str, *, status: str, summary: str | None = None) -> None:
+        if status not in RUN_STATES or status == "running":
+            raise StoreError(f"cannot finish a run with state {status!r}")
+        with self._lock:
+            self._execute(
+                "UPDATE runs SET status = ?, summary = COALESCE(?, summary), "
+                "finished_at = ?, updated_at = ? WHERE id = ?",
+                (status, summary, self._now(), self._now(), run_id),
+            )
+            self.connection.commit()
+
+    def get_run(self, run_id: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self._execute(
+                "SELECT * FROM runs WHERE id = ?", (run_id,)
+            ).fetchone()
+
+    def list_runs(self, *, limit: int = 50) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._execute(
+                "SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
 
     # -- backups ---------------------------------------------------------

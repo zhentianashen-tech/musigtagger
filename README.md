@@ -13,8 +13,10 @@ path allowed to write audio files (`docs/APP.md`).
 - **Contracts:** [`CONTRACTS.md`](CONTRACTS.md)
 - **Application layer / operator guide:** [`docs/APP.md`](docs/APP.md)
 - **Taxonomy data format:** [`taxonomy/FORMAT.md`](taxonomy/FORMAT.md)
-- **Current taxonomy:** `taxonomy/taxonomy-1.0.0.json` (pinned by both the
-  engine and the app)
+- **Current taxonomy:** `taxonomy/taxonomy-1.0.0.json` (Phase 1 pin, used by
+  the metadata/network providers) and `taxonomy/taxonomy-1.1.0.json` (additive
+  Phase 2 vocabulary — same 160 tag ids plus version metadata — gated behind an
+  explicit re-pin for the opt-in audio analysis path)
 
 ## Requirements
 
@@ -68,6 +70,25 @@ accept/edit/reject in the browser, applies reviewed tags with a verified backup
 of every file, and undoes a batch byte-for-byte. Scanning an `.ncm` directory
 reports those files as needing conversion and indexes nothing — the encrypted
 container is never a write target. Details: [`docs/APP.md`](docs/APP.md).
+
+### Opt-in local DSP audio suggestions (Phase 2)
+
+`scan` is metadata-only by default. An **opt-in** local audio path is available
+behind a visible re-pin + `--audio` flag; it runs the accepted weight-free DSP
+floor (no neural weights, no discrepancy claim) and funnels its suggestions
+into the same human review / apply / undo flow:
+
+```bash
+python -m musigtagger.app taxonomy upgrade --to 1.1.0   # opt-in re-pin
+python -m musigtagger.app scan --audio --no-network     # local DSP floor
+python -m musigtagger.app review accept --all           # human review
+python -m musigtagger.app apply                         # backed-up write
+python -m musigtagger.app runs                          # provenance
+```
+
+Requires a local ffmpeg for MP3/FLAC/Ogg → bounded temporary WAV staging
+(sources are read-only). Full workflow, demo commands, and a disposable sample
+library: [`docs/APP.md`](docs/APP.md).
 
 ## Quick start (scan and suggest)
 
@@ -163,10 +184,10 @@ taxonomy/
   taxonomy-0.1.0-draft.json  v0 vocabulary, kept for loader/tooling history
 src/musigtagger/
   contracts/                 immutable value types, provider protocol, taxonomy loader
-  db/                        SQLite schema v1 + forward-only migration runner
-  engine/                    scanner, metadata provider, batch runner, JSONL events
+  db/                        SQLite schema v4 + forward-only migration runner
+  engine/                    scanner, metadata provider, audio DSP floor, batch runner, JSONL events
   ncm.py                     the single NCM decoder and CLI
-  app/                       review UI, write path, backups/undo, events, CLI
+  app/                       review UI, write path, backups/undo, audio staging/pipeline, events, CLI
 tests/                       test suite
 ```
 
@@ -179,10 +200,13 @@ tests/                       test suite
 | Library scanner + metadata suggestion provider | MUSI-7 | delivered |
 | Minimal network release-date lookup (MusicBrainz, schema v2 cache) | MUSI-14 | delivered |
 | Review web app + safe tag write / backup / undo | MUSI-8 | delivered |
+| Opt-in local DSP audio suggestions → human review (MUSI-47) | MUSI-47 | delivered |
 
 Phase 2 (audio analysis) and Phase 3 (network enrichment) add providers behind
 the same `SuggestionProvider` interface. They require no change to these
-contracts; `TrackDescriptor.features` is the reserved Phase 2 seam.
+contracts; `TrackDescriptor.features` is the reserved Phase 2 seam. The opt-in
+audio slice (MUSI-47) wires the accepted weight-free DSP floor through that
+seam; it makes no neural-inference or discrepancy claim.
 
 ## Safety invariants (apply to all later code)
 
