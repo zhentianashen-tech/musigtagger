@@ -44,7 +44,7 @@ them; it only specifies how the application layer carries them out.
 | D2 | Model weights are **fetched-not-bundled**, **SHA-256-pinned**, and cached under `~/Library/Application Support/musigtagger/models/<model>@<sha256>/`. | MUSI-18 / MUSI-21 |
 | D3 | Audio confidence is **squashed, capped at 0.70** until post-deployment calibration raises it. | MUSI-18 |
 | D4 | **No free-form reference/enrichment panel**; no ambient free-text UI descriptions. Taxonomy-constrained tag suggestions are the only suggestion lane. | MUSI-18 operator ruling |
-| D5 | When the audio model **materially disagrees** with existing track evidence beyond paraphrase (synonyms/aliases excluded), raise **exactly one review item** instead of silently resolving. | MUSI-18 / MUSI-22 |
+| D5 | When the audio model **materially disagrees** with existing track evidence beyond paraphrase (see §9.2 for the full paraphrase definition), raise **exactly one review item** instead of silently resolving. | MUSI-18 / MUSI-22 |
 | D6 | Evaluation gates (binding thresholds): audio-proxy agreement **≥ 75%**, combined **≥ 85%**, post-deployment **human-outcome calibration**, and **repeatability** within a pinned model/runtime/device configuration. | MUSI-30 |
 | D7 | Taxonomy **1.0.0 remains fully operational**; **1.1.0 is a per-library opt-in re-pin** that must preserve historical suggestions/events. | MUSI-27 / this issue |
 | D8 | This stage proposes **model download / manual placement only**; **no automatic acquisition** of weights. | this issue |
@@ -53,6 +53,14 @@ them; it only specifies how the application layer carries them out.
 Thresholds in D6 are **evaluator-owned** and are listed here only so the app knows they will
 be measured; the app does not implement or police them (it must not hard-code them into
 suggestion logic).
+
+**License labels (verified from MUSI-29 wheel metadata / MUSI-38 F8):** musicnn is
+**ISC**-licensed (`License: ISC` in the wheel metadata), not MIT. The LAION CLAP **music**
+checkpoint is **cc0-1.0** and lives only in the `laion_clap` package; the native
+`transformers` CLAP checkpoints are **apache-2.0** and are a *different* (general-audio)
+training target. The CLAP checkpoint/license choice therefore stays **open** (MUSI-38 F1) —
+an operator decision. This document keeps `audio.model` as the LAION CLAP music checkpoint
+and does **not** substitute a native `transformers` checkpoint.
 
 ---
 
@@ -77,9 +85,11 @@ the pure provider call, once per track, and providers stay pure:
 class FeatureExtractor(Protocol):
     """Port: read + analyse one audio file, returning a descriptor with features.
 
-    This is the ONLY Phase 2 boundary where reading the audio file and running
-    model inference is allowed. It must not write audio files, write tags, write
-    the database, or emit events; it returns data only.
+    This is the ONLY Phase 2 boundary where running model inference over decoded
+    audio is allowed, and it is read-only and WAV-PCM-only: it consumes the
+    already-decoded PCM staged by the app ingest layer (see below) and never
+    decodes source formats itself. It must not write audio files, write tags,
+    write the database, or emit events; it returns data only.
     """
     def extract(self, descriptor: TrackDescriptor) -> TrackDescriptor: ...
 ```
@@ -105,9 +115,30 @@ When absent, the loop is byte-for-byte the Phase 1 path.
 `TrackDescriptor`, or `AudioFeatures` is required; Phase 1 providers continue to receive
 `features=None` when no extractor is configured.
 
-**Invariants preserved:** the extractor is a *reader*, not a writer. The sole audio-file
-**writer** remains the application's `ApplyService`/`BackupManager` (§8). An extractor that
-writes audio files is a contract violation, same as a provider that does.
+**Invariants preserved:** the engine extractor is a *reader*, not a writer, and is **read-only
+and WAV-PCM-only** — it consumes the decoded PCM staged by the app ingest layer and never
+decodes source formats itself. The app remains the **sole audio-file writer**: it writes the
+bounded temporary WAV PCM (below) and, on apply, the `ApplyService`/`BackupManager` (§8) path.
+An extractor that writes audio files is a contract violation, same as a provider that does.
+
+**Source decode → bounded temporary WAV PCM staging (app ingest layer).** Source MP3/FLAC/Ogg
+is not decoded by the engine. Before `AudioFeatureExtractor.extract` — and before any pure
+`suggest` call — the application ingest layer decodes each source file into a **bounded,
+temporary WAV PCM** staging file via a **verified local decoder capability** (**ffmpeg**,
+detected and version-checked at startup in the same verified-local pattern as model weights
+and the NCM decoder; it is a **local** capability, **not an automatic download and not a
+universal assumption** — an absent or unverifiable decoder is an actionable error, mirroring
+the existing missing-NCM-decoder handling). The staging is:
+
+- **local** — decode runs on-machine, never through a network service;
+- **cancellable** — a track-level cancellation request aborts the decode and removes the
+  staged file;
+- **self-cleaning** — the staged WAV is removed on success, error, or cancel (best-effort,
+  so no staged file is left behind);
+- **bounded and out-of-the-way** — it is written only under the app's own temporary area,
+  **outside** the source tree and **outside** `protected_roots`;
+- **non-mutating** — the conversion never mutates the source file; the source stays
+  read-only throughout and the staged WAV is discarded after extraction.
 
 **Unresolved interface fields:**
 
@@ -490,13 +521,33 @@ There is no discrepancy concept. Review states are the five frozen states
 
 **The application raises at most one review item per (track, facet) where the audio model
 *materially* disagrees with existing track evidence.** "Material" means the model's claim and
-the existing evidence map to **different tags that are not synonyms or aliases** of each
-other under the pinned taxonomy.
+the existing evidence map to **different canonical tags** under the pinned taxonomy, **and**
+the difference is **not** one of the binding paraphrase cases from the MUSI-30 matrix §5
+discrepancy rule:
 
 - **Synonym/alias folding is an app capability, not classification.** The app already
   resolves canonical labels and aliases (`TaxonomyService.tag_id_for_label`). If the model's
   tag and the existing tag resolve to the same id or are aliases of each other, that is a
   *paraphrase*, **not** a discrepancy, and **no** review item is raised.
+- **Ancestor–descendant hierarchy is paraphrase, not discrepancy.** If the model's tag and
+  the existing tag are in an ancestor–descendant relationship under the pinned taxonomy
+  (e.g. a genre parent vs. its child), that is a *paraphrase*, **not** a discrepancy, and
+  **no** review item is raised.
+- **Embedding-similarity ≥ τ is paraphrase, not discrepancy — `[UNRESOLVED — owned by
+  Evaluation & Review Agent]`.** The matrix §5 also excludes claims whose embedding
+  similarity is at or above a threshold τ. This criterion cannot be implemented by
+  `tag_id_for_label` + taxonomy-hierarchy folding alone (it needs an embedding model), and
+  τ is undefined; the matrix assigns **no τ** and this document assigns **none**. Until the
+  operator chooses the τ value and embedding scope, **U4 cannot implement or claim a
+  complete material-discrepancy rule** — the exclusion stays open and is not silently
+  retired.
+- **High-confidence existing evidence only.** A review item is raised only when the existing
+  evidence's stored `suggestions.confidence` is **≥ 0.70 (inclusive)** — the operator-approved
+  cutoff. Existing evidence below 0.70 does **not** trigger (0.69 is below the cutoff; 0.70
+  triggers). This threshold applies to the **existing** evidence's own stored confidence and
+  is **distinct from** the engine's D3 audio-confidence cap of 0.70, which caps the audio
+  model's *emitted* confidence and does **not** set the existing-evidence cutoff — the two
+  0.70 values are independent decisions.
 - **Exactly one item.** When a material discrepancy exists, the app emits a single review
   item for that (track, facet), not one per conflicting suggestion and not a merged
   "best guess". The item carries: the facet, the model's claim (`tag_id`, `confidence`,
@@ -522,6 +573,10 @@ discrepancy item is additive (a proposed v4 `review_items` table + a new event f
   evaluator counts/scopes "material discrepancy" for the D6 gates, and what fields it needs
   in the discrepancy event. The app proposes a minimal additive envelope; the evaluator owns
   the semantics.
+- `[UNRESOLVED — owned by Evaluation & Review Agent]` The **embedding-similarity ≥ τ
+  paraphrase exclusion** (§9.2): the τ threshold value and the embedding model/scope. The
+  matrix leaves τ open and the app cannot compute embedding similarity today, so U4 cannot
+  claim a complete material-discrepancy rule until the operator decides.
 
 ---
 
@@ -619,7 +674,7 @@ plan stay stable.
 | 4 | Structured discrepancy **proposed payload** (who computes material disagreement) | Tagging Engine Engineer (coordinated via parent) |
 | 5 | Cancellation granularity inside extraction/inference | Tagging Engine Engineer |
 | 6 | ~~Taxonomy `1.1.0` content~~ **settled**: per-facet `phase2_available` markers only (`genre`/`mood`/`activity` true; `era`/`origin`/`personal` false), `schema_version` 1, unchanged 160-tag vocabulary, **no `texture` facet** — see `taxonomy/taxonomy-1.1.0.json` | Tag Taxonomy Designer (accepted, MUSI-28) |
-| 7 | Discrepancy/audio **observations** + event fields the evaluator requires | Evaluation & Review Agent |
+| 7 | Discrepancy/audio **observations** + event fields the evaluator requires. The **numeric high-confidence threshold** for existing evidence is **settled** at stored `suggestions.confidence ≥ 0.70` (inclusive); the **embedding-similarity ≥ τ** paraphrase exclusion in §9.2 remains open (no τ assigned) | Evaluation & Review Agent |
 | 8 | `taxonomy_repin` event necessity and envelope | Evaluation & Review Agent |
 | 9 | Cache fingerprint default (size+mtime vs content hash) | Integration decision (proposed default: size+mtime + opt-in `--verify-cache`) |
 | 10 | Model `manifest.json` exact schema | Integration decision (minimal shape proposed in §3.2) |
