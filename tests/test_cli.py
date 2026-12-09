@@ -30,6 +30,7 @@ from musigtagger.app.review import ReviewError
 from musigtagger.app.store import StoreError
 from musigtagger.app.webapp import WebApp
 from musigtagger.app.writer import NothingToApplyError, WriteError
+from musigtagger.contracts import UnknownTagError
 
 from support import AppTestCase, make_library
 
@@ -41,6 +42,7 @@ _HANDLED = (
     StoreError,
     IngestError,
     WriteError,
+    UnknownTagError,
 )
 
 
@@ -231,6 +233,33 @@ class ReviewTransitionTests(CliTestCase):
         code, out, err = self.run_cli("review", "edit", str(sid), "--tag-id", "era.1990s")
         self.assertEqual(code, 1)
         self.assertIn("genre suggestion", err)
+
+    def test_edit_unknown_tag_id_json_error(self) -> None:
+        sid = self.suggestion_ids("genre.hip-hop")[0]
+        code, out, err = self.run_cli(
+            "review", "edit", str(sid), "--tag-id", "genre.nonexistent", "--json"
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertNotIn("Traceback", err)
+        payload = json.loads(err)
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["error"]["code"], "unknown_tag")
+        self.assertIn("unknown tag id", payload["error"]["message"])
+        # No state mutation on a rejected edit.
+        stored = self.context.store.get_suggestion(sid)
+        self.assertEqual(stored["status"], "suggested")
+        self.assertIsNone(stored["final_tag_id"])
+
+    def test_edit_unknown_tag_id_human_error(self) -> None:
+        sid = self.suggestion_ids("genre.hip-hop")[0]
+        code, out, err = self.run_cli(
+            "review", "edit", str(sid), "--tag-id", "genre.nonexistent"
+        )
+        self.assertEqual(code, 1)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("unknown tag id", err)
+        self.assertEqual(self.context.store.get_suggestion(sid)["status"], "suggested")
 
     def test_invalid_transition_is_refused(self) -> None:
         sid = self.suggestion_ids("genre.hip-hop")[0]
@@ -510,3 +539,7 @@ class ErrorReportingTests(unittest.TestCase):
         self.assertEqual(_error_code(ReviewError("x")), "invalid_review")
         self.assertEqual(_error_code(NothingToApplyError("x")), "nothing_to_apply")
         self.assertEqual(_error_code(ProtectedPathError("p", "r")), "protected_path")
+        self.assertEqual(
+            _error_code(UnknownTagError(["genre.nope"], taxonomy_version="1.0.0")),
+            "unknown_tag",
+        )

@@ -36,6 +36,7 @@ from .ingest import IngestError
 from .review import ReviewError
 from .store import REVIEW_STATES, StoreError
 from .writer import NothingToApplyError, WriteError
+from ..contracts import UnknownTagError
 
 DEFAULT_PORT = 8765
 
@@ -354,8 +355,6 @@ def _error_code(exc: Exception) -> str:
         return "ingest"
     if isinstance(exc, StoreError):
         return "store"
-    from ..contracts import UnknownTagError
-
     if isinstance(exc, UnknownTagError):
         return "unknown_tag"
     return "write"
@@ -1013,6 +1012,7 @@ def main(argv: list[str] | None = None) -> int:
         ReviewError,
         StoreError,
         IngestError,
+        UnknownTagError,
     ) as exc:
         _report_error(exc, code=_error_code(exc), json_mode=json_mode)
         return 1
