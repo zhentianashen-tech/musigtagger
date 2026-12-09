@@ -77,6 +77,59 @@ def build_feature_extractor(config: AppConfig, *, cancel: Any = None) -> Any:
     )
 
 
+def _is_under(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _containment_probes(path: Path) -> tuple[Path, ...]:
+    """A path plus its symlink-resolved form, for containment checks.
+
+    Resolution is best-effort: a path that cannot be resolved (e.g. a staging
+    root that does not exist yet) is checked only in its literal form.
+    """
+    resolved = path
+    try:
+        resolved = path.resolve(strict=False)
+    except OSError:  # pragma: no cover - defensive
+        pass
+    if resolved == path:
+        return (path,)
+    return (path, resolved)
+
+
+def _assert_staging_root_safe(config: AppConfig) -> None:
+    """Refuse a staging root placed under the library or a protected root.
+
+    The staged WAV is the one file this slice writes during analysis, and it
+    must live **outside** the source library and every protected read-only root
+    (MUSI-47). A misconfigured ``--staging-root`` is surfaced up front as an
+    audio configuration error rather than discovered after a decode collides
+    with the files being scanned.
+    """
+    staging = config.staging_root
+    protected = config.protected_root_for(staging)
+    if protected is not None:
+        raise AudioConfigError(
+            f"staging root {str(staging)!r} is under the protected read-only "
+            f"source root {str(protected)!r}; choose a staging root outside "
+            "every source/protected root (the temporary WAV must never be "
+            "written into the files being scanned)"
+        )
+    for probe in _containment_probes(staging):
+        for library in _containment_probes(config.library_root):
+            if _is_under(probe, library):
+                raise AudioConfigError(
+                    f"staging root {str(staging)!r} is under the library root "
+                    f"{str(config.library_root)!r}; choose a staging root "
+                    "outside the scanned library (the temporary WAV must never "
+                    "be written into the files being scanned)"
+                )
+
+
 def dsp_fallback_summary(config: AppConfig) -> str:
     """The one-line, persisted disclosure of which analysis actually ran."""
     return (
@@ -143,6 +196,11 @@ def build_audio_pipeline(
             f"{sorted(PHASE2_AUDIO_FACETS)}; refusing to run audio analysis "
             "until the accepted set is reconciled"
         )
+
+    # The temporary WAV must live outside the source library and every
+    # protected read-only root; refuse a misconfigured staging root before
+    # touching the decoder or any source file.
+    _assert_staging_root_safe(config)
 
     ffmpeg = verify_ffmpeg(config.ffmpeg_path)
     staging = AudioStaging(

@@ -88,6 +88,48 @@ class AudioPipelineGatingTests(unittest.TestCase):
         self.assertIn("/weights/root", summary)
         self.assertIn("no neural model weights", summary)
 
+    def test_staging_root_under_library_root_is_refused(self) -> None:
+        # The temporary WAV must never be written into the scanned library, so a
+        # staging root under the library root is a configuration error (checked
+        # before ffmpeg is verified, so this runs without a decoder).
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            config = AppConfig(
+                library_root=base / "library",
+                database_path=base / "library.sqlite3",
+                backup_root=base / "backups",
+                events_path=base / "events.jsonl",
+                taxonomy_dir=TAXONOMY_DIR,
+                taxonomy_version="1.1.0",
+                protected_roots=(),
+                audio_enabled=True,
+                staging_root=base / "library" / "staging",
+            )
+            with self.assertRaises(AudioConfigError) as caught:
+                build_audio_pipeline(config, _taxonomy("1.1.0"))
+            self.assertIn("library root", str(caught.exception))
+            self.assertIn("staging root", str(caught.exception))
+
+    def test_staging_root_under_protected_root_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            protected = base / "readonly-source"
+            config = AppConfig(
+                library_root=base / "library",
+                database_path=base / "library.sqlite3",
+                backup_root=base / "backups",
+                events_path=base / "events.jsonl",
+                taxonomy_dir=TAXONOMY_DIR,
+                taxonomy_version="1.1.0",
+                protected_roots=(protected,),
+                audio_enabled=True,
+                staging_root=protected / "staging",
+            )
+            with self.assertRaises(AudioConfigError) as caught:
+                build_audio_pipeline(config, _taxonomy("1.1.0"))
+            self.assertIn("protected", str(caught.exception))
+            self.assertIn("staging root", str(caught.exception))
+
 
 @unittest.skipUnless(HAS_FFMPEG, "no local ffmpeg available for pipeline construction")
 class AudioPipelineConstructionTests(unittest.TestCase):

@@ -36,8 +36,14 @@ from .backup import BackupError
 from .config import AppConfig, ProtectedPathError
 from .events import taxonomy_repin_event
 from .factory import AppContext, build_context
-from .ingest import IngestError
+from .ingest import IngestError, ScanCancelled
 from .review import ReviewError
+from .staging import (
+    AudioStagingError,
+    FfmpegUnavailableError,
+    StagingCancelled,
+    StagingDecodeError,
+)
 from .store import REVIEW_STATES, StoreError, TaxonomyRepinError
 from .taxonomy_service import (
     PHASE2_TAXONOMY_VERSION,
@@ -443,6 +449,14 @@ def _error_code(exc: Exception) -> str:
     if isinstance(exc, UnknownTagError):
         return "unknown_tag"
     if isinstance(exc, AudioConfigError):
+        return "audio"
+    if isinstance(exc, FfmpegUnavailableError):
+        return "ffmpeg_unavailable"
+    if isinstance(exc, StagingDecodeError):
+        return "audio_decode"
+    if isinstance(exc, (StagingCancelled, ScanCancelled)):
+        return "cancelled"
+    if isinstance(exc, AudioStagingError):
         return "audio"
     if isinstance(exc, TaxonomyVersionMismatch):
         return "taxonomy"
@@ -1280,6 +1294,8 @@ def main(argv: list[str] | None = None) -> int:
         IngestError,
         UnknownTagError,
         AudioConfigError,
+        AudioStagingError,
+        ScanCancelled,
         TaxonomyVersionMismatch,
     ) as exc:
         _report_error(exc, code=_error_code(exc), json_mode=json_mode)

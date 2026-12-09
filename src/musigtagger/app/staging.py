@@ -27,6 +27,7 @@ from __future__ import annotations
 import secrets
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,18 @@ MAX_STAGED_SECONDS = MAX_STAGED_SAMPLES // STAGING_SAMPLE_RATE
 #: cap keeps the real output far below this; the guard catches a misbehaving
 #: decoder before it can fill the staging disk.
 MAX_STAGED_BYTES = MAX_STAGED_SAMPLES * 2 + 4096
+
+#: How often the decode loop polls the in-flight ffmpeg process and re-checks
+#: the cancellation token. Small enough that a mid-decode cancel terminates the
+#: decoder promptly, large enough to avoid busy-spinning.
+_POLL_INTERVAL = 0.05
+
+#: Time allowed for draining ffmpeg's (small, ``-v error``-capped) stderr once
+#: it has exited. The real decode deadline is :data:`AudioStaging.decode_timeout`.
+_COMMUNICATE_TIMEOUT = 10.0
+
+#: Grace period after ``SIGTERM`` before the decoder is escalated to ``SIGKILL``.
+_TERMINATE_GRACE = 5.0
 
 
 class AudioStagingError(Exception):
@@ -178,6 +191,11 @@ class AudioStaging:
         ffmpeg stops reading the source after :data:`MAX_STAGED_SECONDS`, the
         result is checked against :data:`MAX_STAGED_BYTES`, and a partial output
         is removed on every failure/cancellation/timeout path.
+
+        The decode runs under :class:`subprocess.Popen` with a poll loop (not a
+        blocking :func:`subprocess.run`), so a cancellation token set *while
+        ffmpeg is decoding* terminates the in-flight process within
+        :data:`_POLL_INTERVAL` instead of waiting out the wall-clock timeout.
         """
         self._check_cancel()
         self.temp_root.mkdir(parents=True, exist_ok=True)
@@ -200,18 +218,47 @@ class AudioStaging:
             str(output),
         ]
         keep = False
+        proc: subprocess.Popen | None = None
+        stderr = ""
         try:
-            completed = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=self.decode_timeout,
-            )
-            self._check_cancel()
-            if completed.returncode != 0:
+            try:
+                proc = subprocess.Popen(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            except OSError as exc:
+                raise StagingDecodeError(
+                    f"ffmpeg failed to start for {source.name}: {exc}"
+                ) from exc
+
+            try:
+                deadline = time.monotonic() + self.decode_timeout
+                while True:
+                    # A cancel token set mid-decode stops ffmpeg now, not after
+                    # the wall-clock timeout elapses.
+                    self._check_cancel()
+                    returncode = proc.poll()
+                    if returncode is not None:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise StagingDecodeError(
+                            f"ffmpeg timed out decoding {source.name} "
+                            f"(>{self.decode_timeout:.1f}s)"
+                        )
+                    time.sleep(_POLL_INTERVAL)
+                _stdout, stderr = proc.communicate(timeout=_COMMUNICATE_TIMEOUT)
+            finally:
+                # Never leave ffmpeg running, whatever path exits the loop
+                # (normal exit, timeout, or cancellation).
+                if proc is not None and proc.poll() is None:
+                    self._terminate(proc)
+
+            if proc.returncode != 0:
                 raise StagingDecodeError(
                     f"ffmpeg could not decode {source.name}: "
-                    f"{completed.stderr.strip() or 'unknown decoder error'}"
+                    f"{stderr.strip() or 'unknown decoder error'}"
                 )
             if not output.is_file():
                 raise StagingDecodeError(
@@ -237,6 +284,19 @@ class AudioStaging:
         finally:
             if not keep:
                 self.cleanup(output)
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen) -> None:
+        """Stop a running decoder, escalating to ``SIGKILL`` if it ignores
+        ``SIGTERM``, and reap it so no zombie or runaway child is left behind."""
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=_TERMINATE_GRACE)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
     def cleanup(self, wav_path: Path) -> None:
         """Best-effort removal of a temporary staged WAV."""

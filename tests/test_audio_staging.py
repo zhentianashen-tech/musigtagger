@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -215,6 +217,66 @@ class FfmpegDiscoveryTests(unittest.TestCase):
             fake.chmod(0o755)
             with self.assertRaises(FfmpegUnavailableError):
                 verify_ffmpeg(fake)
+
+
+class StagingCancellationTests(unittest.TestCase):
+    """F3 (MUSI-47): a cancel token set while ffmpeg is decoding stops it.
+
+    Uses a fake decoder (no real ffmpeg) that writes a partial file and then
+    blocks, so the test runs on any machine and is deterministic.
+    """
+
+    def setUp(self) -> None:
+        self.tempdir = Path(tempfile.mkdtemp(prefix="musictagger-cancel-"))
+        self.staging_root = self.tempdir / "staging"
+        self.source = self.tempdir / "one.mp3"
+        self.source.write_bytes(b"the fake decoder ignores the input")
+
+    def tearDown(self) -> None:
+        import shutil
+
+        shutil.rmtree(self.tempdir, ignore_errors=True)
+
+    def _blocking_decoder(self) -> Path:
+        fake = self.tempdir / "blocking-ffmpeg"
+        # Write a partial output then spin forever in the shell process itself,
+        # so a SIGTERM to the decoder reliably stops it (no orphaned `sleep`).
+        fake.write_text(
+            "#!/bin/sh\n"
+            "for last do :; done\n"
+            "printf 'partial' > \"$last\"\n"
+            "while :; do :; done\n"
+        )
+        fake.chmod(0o755)
+        return fake
+
+    def test_cancel_during_decode_terminates_promptly_and_cleans_up(self) -> None:
+        cancel = threading.Event()
+
+        def set_cancel() -> None:
+            time.sleep(0.2)
+            cancel.set()
+
+        thread = threading.Thread(target=set_cancel, daemon=True)
+        thread.start()
+        try:
+            staging = AudioStaging(
+                ffmpeg=self._blocking_decoder(),
+                temp_root=self.staging_root,
+                cancel=cancel,
+                decode_timeout=120.0,
+            )
+            started = time.monotonic()
+            with self.assertRaises(StagingCancelled):
+                staging.decode_to_wav(self.source)
+            elapsed = time.monotonic() - started
+        finally:
+            thread.join(timeout=2.0)
+        # Cancellation is responsive: it returned in ~0.2 s (plus the poll
+        # interval), not after the 120 s wall-clock timeout.
+        self.assertLess(elapsed, 5.0)
+        # The partial WAV was removed on the cancellation path.
+        self.assertFalse(self.staging_root.exists() and list(self.staging_root.iterdir()))
 
 
 def _probe_wav(path: Path) -> dict[str, object]:
