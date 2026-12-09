@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from musigtagger.app.store import LibraryStore, StoreError, TaxonomyPinError
+from musigtagger.app.store import LibraryStore, StoreError
 from musigtagger.contracts import TrackDescriptor
 
 from support import TAXONOMY_VERSION, AppTestCase
@@ -30,11 +30,15 @@ class PinTests(unittest.TestCase):
         finally:
             store.close()
 
-    def test_refuses_to_reopen_with_another_version(self) -> None:
+    def test_reopen_adopts_existing_pin(self) -> None:
+        """The stored pin is authoritative; a later bootstrap value is ignored."""
         store = LibraryStore(self.database, taxonomy_version=TAXONOMY_VERSION)
         store.close()
-        with self.assertRaises(TaxonomyPinError):
-            LibraryStore(self.database, taxonomy_version="0.1.0-draft")
+        reopened = LibraryStore(self.database, taxonomy_version="0.1.0-draft")
+        try:
+            self.assertEqual(reopened.pinned_taxonomy_version(), TAXONOMY_VERSION)
+        finally:
+            reopened.close()
 
     def test_unknown_review_state_is_rejected(self) -> None:
         store = LibraryStore(self.database, taxonomy_version=TAXONOMY_VERSION)

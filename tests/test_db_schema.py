@@ -30,6 +30,8 @@ EXPECTED_TABLES = {
     "tag_backups",
     "library_meta",
     "release_date_cache",
+    "runs",
+    "taxonomy_pins",
 }
 
 
@@ -46,16 +48,16 @@ class SchemaTests(unittest.TestCase):
         return self.connection
 
     def test_version_marker(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 3)
+        self.assertEqual(SCHEMA_VERSION, 4)
         self.assertEqual(
             self.conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
         )
         rows = self.conn.execute(
             "SELECT version, description FROM schema_migrations"
         ).fetchall()
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 4)
         self.assertEqual(
-            [row["version"] for row in rows], [1, 2, 3]
+            [row["version"] for row in rows], [1, 2, 3, 4]
         )  # forward-only audit trail
 
     def test_expected_tables_exist(self) -> None:
@@ -70,7 +72,7 @@ class SchemaTests(unittest.TestCase):
         count = self.conn.execute(
             "SELECT COUNT(*) FROM schema_migrations"
         ).fetchone()[0]
-        self.assertEqual(count, 3)
+        self.assertEqual(count, 4)
 
     def test_v1_database_upgrades_in_place_and_keeps_v1_rows(self) -> None:
         """A v1 database gains the cache table without touching v1 data."""
@@ -120,12 +122,13 @@ class SchemaTests(unittest.TestCase):
             connection.commit()
             connection.close()
 
-    def test_v2_database_upgrades_to_v3_and_keeps_cache_rows(self) -> None:
+    def test_v2_database_upgrades_to_latest_and_keeps_cache_rows(self) -> None:
         """The MUSI-14 defect-fix migration adds query_version, keeps rows.
 
         The stale no-match rows that masked the query bug are *not* deleted
         (they stay inspectable); they are invalidated by their query_version
-        of 0 instead of by destruction.
+        of 0 instead of by destruction. The v2 fixture also upgrades through
+        v3 to the current (v4) schema.
         """
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "library.sqlite3"

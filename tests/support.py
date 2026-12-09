@@ -8,6 +8,7 @@ The real mutagen adapter is covered separately in ``test_tagio_mutagen.py``.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import shutil
@@ -160,6 +161,16 @@ def make_library(root: Path, count: int, *, content: str = "audio") -> list[Path
     return paths
 
 
+def _unique_run_id_factory():
+    """A run-id factory unique across calls (runs are now persisted)."""
+    counter = itertools.count()
+
+    def factory() -> str:
+        return f"run-test-{next(counter)}"
+
+    return factory
+
+
 class AppTestCase(unittest.TestCase):
     """Base case: an isolated directory, config, and wired app context."""
 
@@ -188,7 +199,7 @@ class AppTestCase(unittest.TestCase):
             codec=self.tagger,
             scanner=self.scanner,
             providers=[("test.stub", self.provider)],
-            run_id_factory=lambda: "run-test",
+            run_id_factory=_unique_run_id_factory(),
         )
 
     def tearDown(self) -> None:

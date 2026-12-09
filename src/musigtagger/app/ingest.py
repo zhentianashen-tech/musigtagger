@@ -15,15 +15,24 @@ contains no classification logic.
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import secrets
-from dataclasses import dataclass, field
+import threading
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Protocol, Sequence, runtime_checkable
 
 from ..contracts import SuggestionProvider, TagSuggestion, TrackDescriptor
+from .audio import (
+    AUDIO_PROVIDER_SOURCE,
+    MIN_AUDIO_TAXONOMY_VERSION,
+    AudioPipeline,
+    build_audio_pipeline,
+)
 from .config import AppConfig
-from .events import EventLog, suggestion_event
+from .events import EventLog, analysis_event, suggestion_event
+from .staging import StagingCancelled, StagingDecodeError
 from .store import LibraryStore
 from .taxonomy_service import TaxonomyService
 from .util import Clock, utc_now_iso
@@ -31,6 +40,10 @@ from .util import Clock, utc_now_iso
 
 class IngestError(Exception):
     """A configured scanner or provider could not be loaded."""
+
+
+class ScanCancelled(Exception):
+    """The run's cancellation token was set (operator interrupt or cancel())."""
 
 
 @dataclass(frozen=True)
@@ -67,6 +80,9 @@ class ScanReport:
     suggestions_duplicate: int = 0
     suggestions_unknown: int = 0
     providers: tuple[str, ...] = field(default_factory=tuple)
+    run_kind: str = "scan"
+    run_status: str = "completed"
+    run_summary: str | None = None
 
     @property
     def skipped_count(self) -> int:
@@ -264,6 +280,7 @@ class IngestionService:
         providers: Sequence[tuple[str, SuggestionProvider]] = (),
         clock: Clock = utc_now_iso,
         run_id_factory=None,
+        audio_pipeline: AudioPipeline | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -273,93 +290,207 @@ class IngestionService:
         self.providers = tuple(providers)
         self._clock = clock
         self._run_id_factory = run_id_factory or new_run_id
+        #: Injected audio path (tests / custom extractor); when None and audio
+        #: is enabled, the accepted DSP floor is built lazily per scan.
+        self.audio_pipeline = audio_pipeline
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        """Request cancellation of an in-flight scan (cooperative)."""
+        self._cancel.set()
+
+    def _check_cancel(self) -> None:
+        if self._cancel.is_set():
+            raise ScanCancelled("scan cancelled")
+
+    def _audio_pipeline(self) -> AudioPipeline | None:
+        if self.audio_pipeline is not None:
+            return self.audio_pipeline
+        if not self.config.audio_enabled:
+            return None
+        return build_audio_pipeline(
+            self.config, self.taxonomy.taxonomy, cancel=self._cancel
+        )
+
+    def _providers_for(
+        self, audio_pipeline: AudioPipeline | None
+    ) -> tuple[tuple[str, SuggestionProvider], ...]:
+        if audio_pipeline is None:
+            return self.providers
+        if any(name == audio_pipeline.provider_source for name, _ in self.providers):
+            return self.providers
+        return self.providers + (
+            (audio_pipeline.provider_source, audio_pipeline.provider),
+        )
+
+    def _analyze(
+        self, descriptor: TrackDescriptor, audio_pipeline: AudioPipeline
+    ) -> tuple[TrackDescriptor, str | None]:
+        """Populate audio features for one track; never mutates the source.
+
+        WAV is decoded by the engine directly. MP3/FLAC/Ogg are decoded into a
+        bounded temporary WAV and that WAV is removed before returning. A
+        decode failure abstains (features stay ``None``) and returns a skip
+        reason, so the metadata path still runs for that file.
+        """
+        path = Path(descriptor.path)
+        if path.suffix.lower() == ".wav":
+            return audio_pipeline.extractor.extract(descriptor), None
+        try:
+            staged = audio_pipeline.staging.decode_to_wav(path)
+        except StagingCancelled:
+            raise
+        except StagingDecodeError as exc:
+            return descriptor, f"audio decode failed: {exc}"
+        try:
+            staged_descriptor = replace(descriptor, path=str(staged), format="wav")
+            result = audio_pipeline.extractor.extract(staged_descriptor)
+            return replace(descriptor, features=result.features), None
+        finally:
+            audio_pipeline.staging.cleanup(staged)
 
     def scan(self, root: str | Path | None = None) -> ScanReport:
+        # Engine import is lazy by convention: it pulls in mutagen.
+        from ..engine.audio.extractor import AnalysisCancelled
+
         scan_root = (
             Path(root).expanduser().resolve() if root else self.config.library_root
         )
         run_id = self._run_id_factory()
+        audio_pipeline = self._audio_pipeline()
+        providers = self._providers_for(audio_pipeline)
+        run_kind = "analyze" if audio_pipeline is not None else "scan"
+        config_json: str | None = None
+        summary: str | None = None
+        if audio_pipeline is not None:
+            config_json = json.dumps(
+                audio_pipeline.analysis_config, sort_keys=True
+            )
+            summary = audio_pipeline.summary
+
+        self.store.start_run(
+            run_id=run_id,
+            kind=run_kind,
+            taxonomy_version=self.taxonomy.version,
+            analysis_config_json=config_json,
+            summary=summary,
+        )
         indexed = 0
         skipped: list[SkippedPath] = []
         created = duplicates = unknown = 0
-        for item in self.scanner.scan(scan_root):
-            if item.descriptor is None:
-                skipped.append(
-                    SkippedPath(
-                        path=str(item.path),
-                        reason=item.error or "unreadable",
-                        code=item.code or "unreadable",
-                    )
-                )
-                continue
-            track_id = self.store.upsert_track(
-                item.descriptor,
-                file_size_bytes=item.file_size_bytes,
-                mtime_ns=item.mtime_ns,
-            )
-            indexed += 1
-            for source_name, provider in self.providers:
-                try:
-                    suggestions = provider.suggest(item.descriptor)
-                except Exception as exc:  # noqa: BLE001 - per-track isolation
+        try:
+            for item in self.scanner.scan(scan_root):
+                self._check_cancel()
+                if item.descriptor is None:
                     skipped.append(
                         SkippedPath(
                             path=str(item.path),
-                            reason=f"provider {source_name} failed: {exc}",
-                            code="provider_error",
+                            reason=item.error or "unreadable",
+                            code=item.code or "unreadable",
                         )
                     )
                     continue
-                for suggestion in suggestions:
-                    if not isinstance(suggestion, TagSuggestion):
+                descriptor = item.descriptor
+                if audio_pipeline is not None:
+                    descriptor, audio_skip = self._analyze(descriptor, audio_pipeline)
+                    if audio_skip is not None:
                         skipped.append(
                             SkippedPath(
-                                path=str(item.path),
-                                reason=(
-                                    f"provider {source_name} returned a non-"
-                                    f"TagSuggestion: {suggestion!r}"
-                                ),
-                                code="provider_contract",
+                                path=str(descriptor.path),
+                                reason=audio_skip,
+                                code="audio_decode_error",
                             )
                         )
-                        continue
+                    elif descriptor.features is not None:
+                        self.events.emit(
+                            analysis_event(
+                                run_id=run_id,
+                                taxonomy_version=self.taxonomy.version,
+                                track_path=descriptor.path,
+                                track_format=descriptor.format,
+                                analysis_config=audio_pipeline.analysis_config,
+                            )
+                        )
+                track_id = self.store.upsert_track(
+                    descriptor,
+                    file_size_bytes=item.file_size_bytes,
+                    mtime_ns=item.mtime_ns,
+                )
+                indexed += 1
+                self.store.update_run(run_id, progress_done=indexed)
+                for source_name, provider in providers:
                     try:
-                        self.taxonomy.validate([suggestion.tag_id])
-                    except Exception as exc:  # noqa: BLE001 - unknown tag is data
-                        unknown += 1
+                        suggestions = provider.suggest(descriptor)
+                    except Exception as exc:  # noqa: BLE001 - per-track isolation
                         skipped.append(
                             SkippedPath(
-                                path=str(item.path),
-                                reason=(
-                                    f"provider {source_name} suggested unknown tag "
-                                    f"{suggestion.tag_id!r}: {exc}"
-                                ),
-                                code="unknown_tag",
+                                path=str(descriptor.path),
+                                reason=f"provider {source_name} failed: {exc}",
+                                code="provider_error",
                             )
                         )
                         continue
-                    self.events.emit(
-                        suggestion_event(
-                            run_id=run_id,
-                            taxonomy_version=self.taxonomy.version,
-                            track_path=item.descriptor.path,
-                            track_format=item.descriptor.format,
-                            suggestion=suggestion,
+                    for suggestion in suggestions:
+                        if not isinstance(suggestion, TagSuggestion):
+                            skipped.append(
+                                SkippedPath(
+                                    path=str(descriptor.path),
+                                    reason=(
+                                        f"provider {source_name} returned a non-"
+                                        f"TagSuggestion: {suggestion!r}"
+                                    ),
+                                    code="provider_contract",
+                                )
+                            )
+                            continue
+                        try:
+                            self.taxonomy.validate([suggestion.tag_id])
+                        except Exception as exc:  # noqa: BLE001 - unknown tag is data
+                            unknown += 1
+                            skipped.append(
+                                SkippedPath(
+                                    path=str(descriptor.path),
+                                    reason=(
+                                        f"provider {source_name} suggested unknown "
+                                        f"tag {suggestion.tag_id!r}: {exc}"
+                                    ),
+                                    code="unknown_tag",
+                                )
+                            )
+                            continue
+                        self.events.emit(
+                            suggestion_event(
+                                run_id=run_id,
+                                taxonomy_version=self.taxonomy.version,
+                                track_path=descriptor.path,
+                                track_format=descriptor.format,
+                                suggestion=suggestion,
+                            )
                         )
-                    )
-                    suggestion_id = self.store.add_suggestion(
-                        track_id,
-                        tag_id=suggestion.tag_id,
-                        confidence=suggestion.confidence,
-                        source=suggestion.source,
-                        evidence=suggestion.evidence,
-                        taxonomy_version=self.taxonomy.version,
-                        engine_run_id=run_id,
-                    )
-                    if suggestion_id is None:
-                        duplicates += 1
-                    else:
-                        created += 1
+                        suggestion_id = self.store.add_suggestion(
+                            track_id,
+                            tag_id=suggestion.tag_id,
+                            confidence=suggestion.confidence,
+                            source=suggestion.source,
+                            evidence=suggestion.evidence,
+                            taxonomy_version=self.taxonomy.version,
+                            engine_run_id=run_id,
+                        )
+                        if suggestion_id is None:
+                            duplicates += 1
+                        else:
+                            created += 1
+        except (ScanCancelled, AnalysisCancelled, StagingCancelled):
+            self.store.finish_run(run_id, status="cancelled", summary=summary)
+            raise
+        except KeyboardInterrupt:
+            self.store.finish_run(run_id, status="cancelled", summary=summary)
+            raise
+        except Exception:  # noqa: BLE001 - run must be failed before re-raising
+            self.store.finish_run(run_id, status="failed", summary=summary)
+            raise
+        self.store.update_run(run_id, progress_total=indexed)
+        self.store.finish_run(run_id, status="completed", summary=summary)
         return ScanReport(
             run_id=run_id,
             root=str(scan_root),
@@ -368,7 +499,10 @@ class IngestionService:
             suggestions_new=created,
             suggestions_duplicate=duplicates,
             suggestions_unknown=unknown,
-            providers=tuple(name for name, _provider in self.providers),
+            providers=tuple(name for name, _provider in providers),
+            run_kind=run_kind,
+            run_status="completed",
+            run_summary=summary,
         )
 
 
@@ -466,6 +600,24 @@ def build_scanner(config: AppConfig, connection: object | None = None) -> Any:
     return default_scanner(connection)
 
 
+def _provider_taxonomy(config: AppConfig, taxonomy: TaxonomyService):
+    """Return the taxonomy to hand to the pinned metadata/network providers.
+
+    The engine metadata provider pins ``PINNED_TAXONOMY_VERSION == "1.0.0"``
+    (its frozen vocabulary) and calls ``require_version``. When the library is
+    explicitly re-pinned to 1.1.0 for the opt-in audio path, those providers
+    still receive the 1.0.0 document (identical tag-id set; 1.1.0 is an
+    additive availability release), so they never see a version they did not
+    agree to. The app-level review/validation still uses the library's pinned
+    1.1.0 taxonomy.
+    """
+    if taxonomy.version == MIN_AUDIO_TAXONOMY_VERSION:
+        from ..contracts import TaxonomyLoader  # lazy: engine-adjacent import
+
+        return TaxonomyLoader.load(config.taxonomy_dir, version="1.0.0")
+    return taxonomy.taxonomy
+
+
 def build_providers(
     config: AppConfig,
     taxonomy: TaxonomyService | None = None,
@@ -485,7 +637,7 @@ def build_providers(
     if taxonomy is None or connection is None:
         return []
     return default_providers(
-        taxonomy.taxonomy,
+        _provider_taxonomy(config, taxonomy),
         connection,
         include_network=config.network_enabled,
     )

@@ -4,8 +4,8 @@ Commands mirror what the web UI does, so the whole workflow is scriptable and
 the safety path can be exercised without a browser:
 
 ``serve``        — start the local review app (default 127.0.0.1:8765)
-``scan``         — scan the library and persist suggestions
-``status``       — counts of tracks, review states, batches
+``scan``         — scan the library and persist suggestions (``--audio`` opts in)
+``status``       — counts of tracks, review states, batches, pin/audio state
 ``convert``      — convert .ncm containers into a persistent MP3/FLAC tree
 ``review list``  — paginated review queue (one row per suggestion)
 ``review show``  — full record for one suggestion
@@ -14,6 +14,8 @@ the safety path can be exercised without a browser:
 ``retry``        — retry the remaining tracks of a failed apply batch
 ``undo``         — undo an apply batch, restoring the exact prior bytes
 ``history``      — show write batches and the event log tail
+``taxonomy status``/``upgrade`` — inspect the pin and re-pin to 1.1.0 (audio)
+``runs``         — list analysis runs and the configuration that produced them
 
 Human-readable output is the default. ``--json`` (available on the top-level
 parser and every command) emits a single JSON object to stdout with a stable
@@ -29,14 +31,32 @@ import json
 import sys
 from pathlib import Path
 
+from .audio import AudioConfigError
 from .backup import BackupError
 from .config import AppConfig, ProtectedPathError
+from .events import taxonomy_repin_event
 from .factory import AppContext, build_context
-from .ingest import IngestError
+from .ingest import IngestError, ScanCancelled
 from .review import ReviewError
-from .store import REVIEW_STATES, StoreError
+from .staging import (
+    AudioStagingError,
+    FfmpegUnavailableError,
+    StagingCancelled,
+    StagingDecodeError,
+)
+from .store import REVIEW_STATES, StoreError, TaxonomyRepinError
+from .taxonomy_service import (
+    PHASE2_TAXONOMY_VERSION,
+    SUPPORTED_TAXONOMY_VERSIONS,
+    assert_repin_safe,
+    phase2_available_facets,
+)
 from .writer import NothingToApplyError, WriteError
-from ..contracts import UnknownTagError
+from ..contracts import (
+    TaxonomyLoader,
+    TaxonomyVersionMismatch,
+    UnknownTagError,
+)
 
 DEFAULT_PORT = 8765
 
@@ -129,6 +149,43 @@ def _common_options(parser: argparse.ArgumentParser) -> None:
         "--page-size", type=int, default=argparse.SUPPRESS, help="review UI page size"
     )
     parser.add_argument(
+        "--audio",
+        dest="audio_enabled",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=(
+            "opt-in local DSP audio scan (WAV/MP3/FLAC/Ogg); requires the library "
+            "to be re-pinned to taxonomy 1.1.0 first"
+        ),
+    )
+    parser.add_argument(
+        "--feature-extractor",
+        dest="feature_extractor_spec",
+        default=argparse.SUPPRESS,
+        help="audio feature extractor as 'module:Attribute' (default: engine DSP floor)",
+    )
+    parser.add_argument(
+        "--models-root",
+        default=argparse.SUPPRESS,
+        help="verified model weights root (the DSP floor loads no weights)",
+    )
+    parser.add_argument(
+        "--ffmpeg",
+        dest="ffmpeg_path",
+        default=argparse.SUPPRESS,
+        help="ffmpeg binary path used for MP3/FLAC/Ogg WAV staging",
+    )
+    parser.add_argument(
+        "--audio-device",
+        default=argparse.SUPPRESS,
+        help="runtime device for the future model chain (DSP floor runs on CPU)",
+    )
+    parser.add_argument(
+        "--staging-root",
+        default=argparse.SUPPRESS,
+        help="temporary WAV staging root (default: system temp)",
+    )
+    parser.add_argument(
         "--json",
         dest="json_output",
         action="store_true",
@@ -203,6 +260,33 @@ def build_parser() -> argparse.ArgumentParser:
     history = subparsers.add_parser("history", help="show batches and event log")
     _common_options(history)
     history.add_argument("--limit", type=int, default=20)
+    history.add_argument(
+        "--run", dest="run_id", default=None, help="show one analysis run's full record"
+    )
+
+    taxonomy_cmd = subparsers.add_parser(
+        "taxonomy", help="inspect and re-pin the library taxonomy"
+    )
+    _common_options(taxonomy_cmd)
+    taxonomy_sub = taxonomy_cmd.add_subparsers(dest="taxonomy_command", required=True)
+
+    tax_status = taxonomy_sub.add_parser(
+        "status", help="show the pinned version and what is available on disk"
+    )
+    _common_options(tax_status)
+
+    tax_upgrade = taxonomy_sub.add_parser(
+        "upgrade",
+        help="re-pin to a newer taxonomy version (forward PATCH/MINOR only)",
+    )
+    _common_options(tax_upgrade)
+    tax_upgrade.add_argument("--to", required=True, help="target version, e.g. 1.1.0")
+
+    runs_cmd = subparsers.add_parser(
+        "runs", help="list analysis/scan runs and their configuration"
+    )
+    _common_options(runs_cmd)
+    runs_cmd.add_argument("--limit", type=int, default=50)
 
     return parser
 
@@ -301,12 +385,19 @@ def _args_to_mapping(args: argparse.Namespace) -> dict[str, object]:
         "scanner_spec",
         "ncm_converter_spec",
         "language",
+        "feature_extractor_spec",
+        "ffmpeg_path",
+        "audio_device",
+        "models_root",
+        "staging_root",
     ):
         value = getattr(args, name, None)
         if value is not None:
             values[name] = value
     if getattr(args, "no_network", False):
         values["network_enabled"] = False
+    if getattr(args, "audio_enabled", False):
+        values["audio_enabled"] = True
     if getattr(args, "page_size", None) is not None:
         values["page_size"] = args.page_size
     protected = getattr(args, "protected_roots", None)
@@ -357,6 +448,18 @@ def _error_code(exc: Exception) -> str:
         return "store"
     if isinstance(exc, UnknownTagError):
         return "unknown_tag"
+    if isinstance(exc, AudioConfigError):
+        return "audio"
+    if isinstance(exc, FfmpegUnavailableError):
+        return "ffmpeg_unavailable"
+    if isinstance(exc, StagingDecodeError):
+        return "audio_decode"
+    if isinstance(exc, (StagingCancelled, ScanCancelled)):
+        return "cancelled"
+    if isinstance(exc, AudioStagingError):
+        return "audio"
+    if isinstance(exc, TaxonomyVersionMismatch):
+        return "taxonomy"
     return "write"
 
 
@@ -426,6 +529,26 @@ def _batch_record(row) -> dict[str, object]:
         "note": row["note"],
         "created_at": row["created_at"],
         "completed_at": row["completed_at"],
+    }
+
+
+def _run_record(row) -> dict[str, object]:
+    return {
+        "id": row["id"],
+        "kind": row["kind"],
+        "status": row["status"],
+        "taxonomy_version": row["taxonomy_version"],
+        "analysis_config": (
+            json.loads(row["analysis_config_json"])
+            if row["analysis_config_json"]
+            else None
+        ),
+        "summary": row["summary"],
+        "progress_done": int(row["progress_done"]),
+        "progress_total": int(row["progress_total"]),
+        "started_at": row["started_at"],
+        "updated_at": row["updated_at"],
+        "finished_at": row["finished_at"],
     }
 
 
@@ -720,16 +843,26 @@ def _cmd_scan(context: AppContext, config: AppConfig, args) -> int:
         "suggestions_duplicate": report.suggestions_duplicate,
         "suggestions_unknown": report.suggestions_unknown,
         "providers": list(report.providers),
+        "run_kind": report.run_kind,
+        "run_status": report.run_status,
+        "run_summary": report.run_summary,
     }
     if _json_requested(args):
         _emit_json(payload)
         return 0
+    if report.run_kind == "analyze":
+        print(f"scan (audio) {report.root}: {report.indexed} indexed, ")
+    else:
+        print(
+            f"scan {report.root}: {report.indexed} indexed, "
+        )
     print(
-        f"scan {report.root}: {report.indexed} indexed, "
-        f"{report.skipped_count} skipped, "
+        f"  {report.skipped_count} skipped, "
         f"{report.suggestions_new} new suggestion(s), "
         f"{report.suggestions_duplicate} duplicate(s)"
     )
+    if report.run_summary:
+        print(f"  {report.run_summary}")
     if not report.providers:
         print(
             "warning: no --provider configured, so no suggestions were "
@@ -755,6 +888,7 @@ def _cmd_scan(context: AppContext, config: AppConfig, args) -> int:
 def _cmd_status(context: AppContext, config: AppConfig, args) -> int:
     counts = context.store.review_counts()
     totals = context.store.counts()
+    recent_runs = context.store.list_runs(limit=1)
     payload = {
         "schema_version": 1,
         "command": "status",
@@ -766,6 +900,8 @@ def _cmd_status(context: AppContext, config: AppConfig, args) -> int:
         "applied": counts["applied"],
         "batches": totals["batches"],
         "taxonomy_version": context.taxonomy.version,
+        "audio_enabled": config.audio_enabled,
+        "last_run_id": recent_runs[0]["id"] if recent_runs else None,
     }
     if _json_requested(args):
         _emit_json(payload)
@@ -774,6 +910,8 @@ def _cmd_status(context: AppContext, config: AppConfig, args) -> int:
     for state in ("suggested", "accepted", "edited", "rejected", "applied"):
         print(f"{state}: {counts[state]}")
     print(f"batches: {totals['batches']}")
+    print(f"taxonomy: {context.taxonomy.version}")
+    print(f"audio: {'enabled' if config.audio_enabled else 'disabled (metadata-only default)'}")
     return 0
 
 
@@ -874,6 +1012,27 @@ def _cmd_undo(context: AppContext, config: AppConfig, args) -> int:
 def _cmd_history(context: AppContext, config: AppConfig, args) -> int:
     from .events import read_events
 
+    if args.run_id is not None:
+        run = context.store.get_run(args.run_id)
+        if run is None:
+            raise StoreError(f"run {args.run_id!r} does not exist")
+        if _json_requested(args):
+            _emit_json(
+                {"schema_version": 1, "command": "history", "run": _run_record(run)}
+            )
+            return 0
+        record = _run_record(run)
+        print(f"run {record['id']}  [{record['kind']}]  {record['status']}")
+        print(f"  taxonomy version: {record['taxonomy_version']}")
+        print(f"  progress: {record['progress_done']}/{record['progress_total']}")
+        print(f"  started: {record['started_at']}  finished: {record['finished_at'] or '—'}")
+        if record["summary"]:
+            print(f"  {record['summary']}")
+        if record["analysis_config"]:
+            print("  analysis_config:")
+            print(json.dumps(record["analysis_config"], indent=2, ensure_ascii=False))
+        return 0
+
     batches = context.store.list_batches(limit=args.limit)
     events = read_events(config.events_path, limit=args.limit)
     if _json_requested(args):
@@ -900,6 +1059,117 @@ def _cmd_history(context: AppContext, config: AppConfig, args) -> int:
     return 0
 
 
+def _cmd_runs(context: AppContext, config: AppConfig, args) -> int:
+    rows = context.store.list_runs(limit=args.limit)
+    if _json_requested(args):
+        _emit_json(
+            {
+                "schema_version": 1,
+                "command": "runs",
+                "runs": [_run_record(row) for row in rows],
+            }
+        )
+        return 0
+    if not rows:
+        print("no analysis runs recorded yet")
+        return 0
+    for row in rows:
+        record = _run_record(row)
+        print(
+            f"run {record['id']}  [{record['kind']}]  {record['status']}  "
+            f"taxonomy={record['taxonomy_version']}  "
+            f"{record['progress_done']}/{record['progress_total']} indexed"
+        )
+        if record["summary"]:
+            print(f"  {record['summary']}")
+    return 0
+
+
+def _cmd_taxonomy_status(context: AppContext, config: AppConfig, args) -> int:
+    available = TaxonomyLoader.available_versions(config.taxonomy_dir)
+    pinned = context.taxonomy.version
+    phase2_facets: tuple[str, ...] = ()
+    if PHASE2_TAXONOMY_VERSION in available:
+        try:
+            phase2_facets = phase2_available_facets(
+                config.taxonomy_dir, PHASE2_TAXONOMY_VERSION
+            )
+        except TaxonomyVersionMismatch:
+            phase2_facets = ()
+    recent_pins = [dict(row) for row in context.store.list_taxonomy_pins(limit=10)]
+    if _json_requested(args):
+        _emit_json(
+            {
+                "schema_version": 1,
+                "command": "taxonomy status",
+                "pinned_version": pinned,
+                "available_versions": list(available),
+                "supported_versions": list(SUPPORTED_TAXONOMY_VERSIONS),
+                "phase2_available_facets": list(phase2_facets),
+                "recent_pins": recent_pins,
+            }
+        )
+        return 0
+    print(f"pinned taxonomy version: {pinned}")
+    print("available on disk:")
+    for version in available:
+        marker = "  <— pinned" if version == pinned else ""
+        print(f"  {version}{marker}")
+    print(f"supported by this application: {', '.join(SUPPORTED_TAXONOMY_VERSIONS)}")
+    if phase2_facets:
+        print(
+            f"phase2_available facets (audio-capable, taxonomy {PHASE2_TAXONOMY_VERSION}): "
+            f"{', '.join(phase2_facets)}"
+        )
+    return 0
+
+
+def _cmd_taxonomy_upgrade(context: AppContext, config: AppConfig, args) -> int:
+    from_version = context.taxonomy.version
+    to_version = args.to
+    if to_version not in SUPPORTED_TAXONOMY_VERSIONS:
+        raise UsageError(
+            f"unsupported target version {to_version!r}; supported: "
+            f"{', '.join(SUPPORTED_TAXONOMY_VERSIONS)}"
+        )
+    if to_version == from_version:
+        raise UsageError(f"library is already pinned to {from_version!r}")
+    try:
+        target = TaxonomyLoader.load(config.taxonomy_dir, version=to_version)
+    except TaxonomyVersionMismatch as exc:
+        raise UsageError(str(exc)) from exc
+    missing = assert_repin_safe(context.taxonomy.taxonomy, target)
+    if missing:
+        raise TaxonomyRepinError(
+            f"target taxonomy {to_version!r} does not define these current tag ids "
+            f"(rename/removal is a MAJOR change): {', '.join(sorted(missing))}"
+        )
+    pinned = context.store.repin_taxonomy(from_version, to_version, actor=config.actor)
+    context.events.emit(
+        taxonomy_repin_event(
+            from_version=from_version, to_version=pinned, actor=config.actor
+        )
+    )
+    if _json_requested(args):
+        _emit_json(
+            {
+                "schema_version": 1,
+                "command": "taxonomy upgrade",
+                "from_version": from_version,
+                "to_version": pinned,
+            }
+        )
+        return 0
+    print(f"re-pinned taxonomy {from_version} -> {pinned}")
+    if pinned == PHASE2_TAXONOMY_VERSION:
+        facets = phase2_available_facets(config.taxonomy_dir, pinned)
+        print(
+            f"audio analysis now available for facets: {', '.join(facets)}; "
+            "use 'python -m musigtagger.app scan --audio'"
+        )
+    return 0
+
+
 def run_command(context: AppContext, config: AppConfig, args) -> int:
     """Execute a parsed command against an already-built application context.
 
@@ -920,10 +1190,20 @@ def run_command(context: AppContext, config: AppConfig, args) -> int:
             return _review_reject(context, config, args)
         raise UsageError(f"unknown review command {sub!r}")
 
+    if args.command == "taxonomy":
+        sub = args.taxonomy_command
+        if sub == "status":
+            return _cmd_taxonomy_status(context, config, args)
+        if sub == "upgrade":
+            return _cmd_taxonomy_upgrade(context, config, args)
+        raise UsageError(f"unknown taxonomy command {sub!r}")
+
     if args.command == "scan":
         return _cmd_scan(context, config, args)
     if args.command == "status":
         return _cmd_status(context, config, args)
+    if args.command == "runs":
+        return _cmd_runs(context, config, args)
     if args.command == "apply":
         return _cmd_apply(context, config, args)
     if args.command == "retry":
@@ -1013,6 +1293,10 @@ def main(argv: list[str] | None = None) -> int:
         StoreError,
         IngestError,
         UnknownTagError,
+        AudioConfigError,
+        AudioStagingError,
+        ScanCancelled,
+        TaxonomyVersionMismatch,
     ) as exc:
         _report_error(exc, code=_error_code(exc), json_mode=json_mode)
         return 1
